@@ -442,7 +442,7 @@ def init_ecapa(
 ):
     """Initialize the ECAPA-TDNN model with a pre-trained checkpoint."""
     model = ECAPA_TDNN_SMALL(feat_dim=feat_dim, feat_type=feat_type)
-    state_dict = torch.load(checkpoint, map_location=lambda storage, loc: storage)
+    state_dict = torch.load(checkpoint, map_location=lambda storage, loc: storage, weights_only=True)
     model.load_state_dict(state_dict["model"], strict=False)
     model = model.to(device).half()
     model.bn.float()
