@@ -17,6 +17,7 @@ from voxtream.utils.generator import (
     DTYPE_MAP,
     configure_cpu_threads,
 )
+from voxtream.utils.generator.helpers import select_device
 from voxtream.utils.generator.context import FrameState, GenerationContext
 from voxtream.utils.generator.helpers import autocast_ctx
 from voxtream.utils.generator.prompt import prepare_prompt
@@ -54,7 +55,7 @@ class SpeechGenerator:
         self.logger = logging.getLogger("voxtream")
         self.spk_rate_config = spk_rate_config
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = select_device()
         dtype = DTYPE_MAP[device]
         batch_size = 1 if config.cfg_gamma is None else 2
 

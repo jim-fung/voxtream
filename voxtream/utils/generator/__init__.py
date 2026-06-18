@@ -4,6 +4,7 @@ from voxtream.utils.generator.helpers import (
     ensure_nltk_resource,
     existing_file,
     interpolate_speaking_rate_params,
+    select_device,
     set_seed,
     text_generator,
 )
@@ -13,6 +14,7 @@ __all__ = [
     "configure_cpu_threads",
     "ensure_nltk_resource",
     "existing_file",
+    "select_device",
     "set_seed",
     "text_generator",
     "interpolate_speaking_rate_params",
