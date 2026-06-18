@@ -30,6 +30,7 @@ from voxtream.utils.app import (
     render_text_progress,
 )
 from voxtream.utils.generator import (
+    empty_device_cache,
     text_generator,
 )
 from voxtream.utils.generator.text import build_text_progress_metadata
@@ -380,6 +381,12 @@ def main():
         help="Path to the examples config file",
         default="assets/examples.json",
     )
+    parser.add_argument(
+        "-cpl",
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile for faster inference (CUDA/MPS).",
+    )
     args = parser.parse_args()
 
     config = load_generator_config(args.config)
@@ -391,7 +398,7 @@ def main():
         examples_config = json.load(f)
     demo_examples = examples_config.get("examples", [])
 
-    speech_generator = SpeechGenerator(config, spk_rate_config)
+    speech_generator = SpeechGenerator(config, spk_rate_config, compile=args.compile)
     speaking_rate_state = SpeakingRateState(app_config.speaking_rate_default)
     generation_control = GenerationControl()
     chunk_size = int(config.mimi_sr * app_config.min_chunk_sec)
@@ -515,6 +522,8 @@ def main():
         stopped = stopped or generation_control.is_stopped()
         if stopped and hasattr(stream, "close"):
             stream.close()
+        # Release accelerator memory between generations (MPS high-water-mark).
+        empty_device_cache(speech_generator.ctx.device)
         final_text = visualization.final_text()
 
         if buffer_len > 0 and not stopped:

@@ -9,6 +9,12 @@ import voxtream.run as run
 
 def test_run_main_output_matches_reference(monkeypatch, tmp_path):
 
+    # The reference fixture was generated on CPU (fp32). Output parity is
+    # device/dtype-specific, so this regression check must run on CPU to be
+    # meaningful -- a different accelerator produces different floating-point
+    # results and cannot match the saved frames.
+    monkeypatch.setenv("VOXTREAM_DEVICE", "cpu")
+
     repo_root = Path(__file__).resolve().parents[1]
     fixture_path = repo_root / "assets" / "test" / "reference_frames.npy"
     config_path = repo_root / "configs" / "generator.json"

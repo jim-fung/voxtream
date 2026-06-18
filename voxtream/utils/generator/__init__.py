@@ -1,6 +1,7 @@
 from voxtream.utils.generator.helpers import (
     DTYPE_MAP,
     configure_cpu_threads,
+    empty_device_cache,
     ensure_nltk_resource,
     existing_file,
     interpolate_speaking_rate_params,
@@ -12,6 +13,7 @@ from voxtream.utils.generator.helpers import (
 __all__ = [
     "DTYPE_MAP",
     "configure_cpu_threads",
+    "empty_device_cache",
     "ensure_nltk_resource",
     "existing_file",
     "select_device",

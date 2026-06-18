@@ -1,7 +1,6 @@
-torch==2.4.0
-torchaudio==2.4.0
-torchtune==0.4.0
-torchao==0.9.0
+torch>=2.7
+torchaudio>=2.7
+torchtune>=0.5
 lightning==2.4.0
 moshi==0.2.11
 huggingface_hub==0.28.1

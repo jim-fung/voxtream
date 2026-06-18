@@ -422,6 +422,12 @@ class SidonSE:
     def load_model(self, device: str = None):
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
+        # Sidon ships CPU/CUDA TorchScript weights only. The CPU build contains
+        # float64 ops that MPS cannot execute (Metal has no float64), and there is
+        # no MPS-specific build. Fall back to CPU for the enhancement pass -- it is
+        # a one-time prompt-prep step, not part of the per-frame hot path.
+        if torch.device(device).type == "mps":
+            device = "cpu"
         self.device = torch.device(device)
 
         logger.debug("Building Sidon SE (%s) on device: %s", self.repo_id, self.device)

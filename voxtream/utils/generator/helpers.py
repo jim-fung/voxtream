@@ -13,7 +13,7 @@ import torch
 DTYPE_MAP = {
     "cpu": torch.float32,
     "cuda": torch.bfloat16,
-    "mps": torch.float32,
+    "mps": torch.float16,
 }
 
 SUPPORTED_DEVICES = {"auto", "cpu", "cuda", "mps"}
@@ -68,9 +68,21 @@ def ensure_nltk_resource(resource: str):
 
 
 def autocast_ctx(device: str, dtype: torch.dtype):
-    if device == "cuda":
+    if device in ("cuda", "mps"):
         return torch.autocast(device_type=device, dtype=dtype)
     return nullcontext()
+
+
+def empty_device_cache(device: str) -> None:
+    """Release the accelerator caching allocator between generations.
+
+    Unified-memory MPS can otherwise hold onto a high-water-mark allocation across
+    long-running server/app sessions. Safe to call on CPU (no-op).
+    """
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif device == "mps" and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 def select_device(requested_device: str | None = None) -> str:
@@ -80,7 +92,11 @@ def select_device(requested_device: str | None = None) -> str:
             f"Unsupported device {device!r}; expected one of {sorted(SUPPORTED_DEVICES)}"
         )
     if device == "auto":
-        return "cuda" if torch.cuda.is_available() else "cpu"
+        if torch.cuda.is_available():
+            return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA device requested but torch.cuda.is_available() is false")
     if device == "mps" and not torch.backends.mps.is_available():

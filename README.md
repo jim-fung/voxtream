@@ -52,11 +52,12 @@ pip install "voxtream>=0.2.3"
 * Speaking rate (optional): target speaking rate in syllables per second.
 
 **Notes**: 
-* The model was tested on Ubuntu 22.04, CUDA 12 and PyTorch 2.4.
+* The model was tested on Ubuntu 22.04, CUDA 12 and PyTorch 2.4, and on Apple Silicon (M-series) with the Metal (MPS) backend.
 * The model requires 2.2Gb of VRAM (enabling speech enhancement adds 2Gb).
 * Maximum generation length is limited to 1 minute.
 * The initial run may take a bit longer to download model weights and warmup model graph.
 * If you experience problems with CUDAGraphs please check this [issue](https://github.com/herimor/voxtream/issues/8).
+* **Apple Silicon / MPS:** the device is selected automatically when CUDA is unavailable but Metal is present. Use `--compile` for Inductor kernel fusion (CUDAGraph capture is CUDA-only and is not used on MPS). For long-running sessions set `export PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0` to let MPS use available unified memory.
 
 ### Command line
 
@@ -178,12 +179,20 @@ To prepare a custom training dataset check [dataset](voxtream/utils/dataset/READ
 
 ## Benchmark
 
-To evaluate model's real time factor (RTF) and First packet latency (FPL) run `voxtream-benchmark`. You can compile model for faster inference using `--compile` flag (note that initial compilation take some time).
+To evaluate model's real time factor (RTF) and First packet latency (FPL) run `voxtream-benchmark`. You can compile model for faster inference using `--compile` flag (note that initial compilation take some time). On Apple Silicon, select the Metal backend explicitly with `--device mps` (it is also chosen automatically via `--device auto`).
 
-| Device  | Compiled           | FPL, ms | RTF   |
-| :-:     | :-:                | :-:     | :-:   |
-| RTX3090 |                    | 74      | 0.256 |
-| RTX3090 | :heavy_check_mark: | 63      | 0.173 |
+```bash
+# Apple Silicon (Metal / MPS)
+voxtream-benchmark --device mps --compile
+# NVIDIA (CUDA)
+voxtream-benchmark --compile
+```
+
+| Device   | Compiled           | FPL, ms | RTF   |
+| :-:      | :-:                | :-:     | :-:   |
+| RTX3090  |                    | 74      | 0.256 |
+| RTX3090  | :heavy_check_mark: | 63      | 0.173 |
+| M-series | :heavy_check_mark: | _(run benchmark)_ | _(run benchmark)_ |
 
 ## TODO
 

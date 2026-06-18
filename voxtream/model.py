@@ -115,6 +115,11 @@ class Model(nn.Module):
         else:
             self.forward_audio_fn = self.forward_audio
 
+        # Lazily-populated cache for reorder_phone_emb's batch index grid. The
+        # batch size is constant within a generation, so the small arange is built
+        # once instead of emitting a kernel every frame.
+        self._reorder_batch_arange: dict[tuple[int, torch.device], torch.Tensor] = {}
+
     def reorder_phone_emb(
         self, phone_emb: torch.Tensor, phoneme_embedding_indices: torch.Tensor
     ) -> torch.Tensor:
@@ -127,7 +132,12 @@ class Model(nn.Module):
             (batch_size, seq_len, dim) generated tokens
         """
         bs, seq_len, num_ph = phoneme_embedding_indices.shape
-        batch_indices = torch.arange(bs).view(bs, 1, 1).expand(bs, seq_len, num_ph)
+        device = phoneme_embedding_indices.device
+        batch_arange = self._reorder_batch_arange.get((bs, device))
+        if batch_arange is None:
+            batch_arange = torch.arange(bs, device=device).view(bs, 1, 1)
+            self._reorder_batch_arange[(bs, device)] = batch_arange
+        batch_indices = batch_arange.expand(bs, seq_len, num_ph)
         phone_emb = phone_emb[batch_indices, phoneme_embedding_indices]
         phone_emb = phone_emb.sum(dim=2)
 
@@ -198,6 +208,7 @@ class Model(nn.Module):
         spk_rate_weight: float,
         cur_spk_rate_cnt: torch.Tensor,
         target_spk_rate_cnt: torch.Tensor,
+        global_pos: int | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -221,6 +232,7 @@ class Model(nn.Module):
             temp_former=self.temp_former,
             temp_former_causal_mask=self.temp_former_causal_mask,
             embed_audio_tokens=self._embed_audio_tokens,
+            global_pos=global_pos,
         )
 
         audio_emb = self._embed_audio_tokens(audio_tokens)

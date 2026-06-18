@@ -88,6 +88,20 @@ def summarize_rows(rows: list[BenchmarkRow]) -> dict[str, float]:
     }
 
 
+def _synchronize_device(generator: SpeechGenerator | None) -> None:
+    """Block until the accelerator finishes queued work so host timing is accurate.
+
+    MPS (and CUDA) execute asynchronously, so perf_counter() reads taken without a
+    sync under-report GPU-bound work. The per-frame .item()/.cpu() syncs inside the
+    generator cover most of the path; this guards the loop start/end boundaries.
+    """
+    device = getattr(getattr(generator, "ctx", None), "device", None)
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elif device == "mps" and torch.backends.mps.is_available():
+        torch.mps.synchronize()
+
+
 def run_case(
     speech_generator: SpeechGenerator,
     config,
@@ -103,6 +117,7 @@ def run_case(
     frame_count = 0
     first_packet_latency = 0.0
     frame_generation_times = []
+    _synchronize_device(speech_generator)
     started = time.perf_counter()
     for frame_count, result in enumerate(speech_stream, start=1):
         gen_time = cast(float, result[1])
@@ -110,6 +125,7 @@ def run_case(
             first_packet_latency = gen_time
         else:
             frame_generation_times.append(gen_time)
+    _synchronize_device(speech_generator)
     total_generation_sec = time.perf_counter() - started
     audio_seconds = frame_count * (config.mimi_frame_ms / 1000.0)
     rtf = total_generation_sec / audio_seconds if audio_seconds else 0.0
@@ -160,8 +176,9 @@ def main():
     parser.add_argument(
         "--warmup-runs",
         type=int,
-        default=1,
-        help="Number of initial rows to exclude from summary metrics.",
+        default=2,
+        help="Number of initial rows to exclude from summary metrics (Inductor "
+        "compile happens on the first run(s); raise this when using --compile).",
     )
     parser.add_argument(
         "--json-output",

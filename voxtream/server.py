@@ -58,7 +58,7 @@ from voxtream.config import (  # type: ignore
     load_speaking_rate_config,
 )
 from voxtream.generator import SpeechGenerator  # type: ignore
-from voxtream.utils.generator import set_seed  # type: ignore
+from voxtream.utils.generator import empty_device_cache, set_seed  # type: ignore
 
 # ---------- Helpers ----------
 
@@ -144,7 +144,10 @@ async def lifespan(app: FastAPI):
     spk_rate_config = load_speaking_rate_config()
 
     app.state.config = config
-    app.state.speech_generator = SpeechGenerator(config, spk_rate_config)
+    compile_graph = os.environ.get("VOXTREAM_COMPILE", "").lower() in ("1", "true", "yes")
+    app.state.speech_generator = SpeechGenerator(
+        config, spk_rate_config, compile=compile_graph
+    )
     app.state.generation_semaphore = threading.BoundedSemaphore(MAX_GENERATION_WORKERS)
     app.state.prompt_root = Path(os.environ.get("VOXTREAM_PROMPT_ROOT", ".")).resolve()
 
@@ -379,6 +382,8 @@ async def synthesis(ws: WebSocket):
             finally:
                 if acquired_generation_slot:
                     ws.app.state.generation_semaphore.release()
+                # Release accelerator memory between generations (MPS high-water-mark).
+                empty_device_cache(speech_generator.ctx.device)
                 if temp_prompt_path is not None:
                     try:
                         temp_prompt_path.unlink(missing_ok=True)

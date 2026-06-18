@@ -72,13 +72,19 @@ def main():
         action="store_true",
         help="Enables prompt enhancement",
     )
+    parser.add_argument(
+        "-cpl",
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile for faster inference (CUDA/MPS).",
+    )
     args = parser.parse_args()
 
     set_seed()
     config = load_generator_config(args.config)
     spk_rate_config = load_speaking_rate_config(args.spk_rate_config)
 
-    speech_generator = SpeechGenerator(config, spk_rate_config)
+    speech_generator = SpeechGenerator(config, spk_rate_config, compile=args.compile)
 
     if args.text is None:
         speech_generator.logger.error("No text provided.")

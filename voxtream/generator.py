@@ -6,7 +6,6 @@ from typing import Dict, Generator, Iterator, Optional
 import numpy as np
 import torch
 import torch._inductor.config
-from moshi.utils.compile import CUDAGraphed
 from silero_vad import load_silero_vad
 
 torch.set_float32_matmul_precision("medium")
@@ -108,6 +107,10 @@ class SpeechGenerator:
         )
         self._autocast_ctx = autocast_ctx(device=device, dtype=dtype)
 
+        # CPU-bound helpers (Mimi decode, phonemizer, speaker encoder) always run
+        # on host threads, even when the transformer runs on the accelerator.
+        configure_cpu_threads()
+
         if self.ctx.device == "cuda":
             if compile:
                 self.model._temp_former = torch.compile(
@@ -120,12 +123,29 @@ class SpeechGenerator:
                     model=self.model._dep_former, dynamic=False, mode="max-autotune"
                 )
             else:
+                # CUDA-only graph capture. Imported lazily so the MPS/CPU paths
+                # never depend on moshi's CUDA-graph compile backend.
+                from moshi.utils.compile import CUDAGraphed
+
                 patch_kv_cache_for_cuda_graph()
                 self.model._temp_former = CUDAGraphed(self.model._temp_former)
                 self.model._dep_former_init = CUDAGraphed(self.model._dep_former)
                 self.model._dep_former = CUDAGraphed(self.model._dep_former)
-        else:
-            configure_cpu_threads()
+        elif self.ctx.device == "mps" and compile:
+            # Inductor kernel fusion for Metal. MPS has no CUDA-graph capture
+            # (reduce-overhead / CUDAGraphed), so only torch.compile is used.
+            # temp_former is a fixed single-token decode; dep_former walks a
+            # growing sequence (2 -> num_codebooks tokens) across 15 steps/frame,
+            # hence dynamic=True there to avoid per-shape recompilation.
+            self.model._temp_former = torch.compile(
+                model=self.model._temp_former, dynamic=False, mode="default"
+            )
+            self.model._dep_former_init = torch.compile(
+                model=self.model._dep_former, dynamic=True, mode="default"
+            )
+            self.model._dep_former = torch.compile(
+                model=self.model._dep_former, dynamic=True, mode="default"
+            )
 
         self._mimi_stream_ctx = None
         self._mimi_streaming_started = False
@@ -199,6 +219,9 @@ class SpeechGenerator:
             .unsqueeze(0)
             .to(self.ctx.device, dtype=torch.int64)
         )
+        # Host-tracked mirror of curr_pos to avoid per-frame GPU->CPU syncs in
+        # sink attention. Holds the last position value in curr_pos.
+        curr_pos_value = int(mimi_codes.size(2)) - 1
 
         eos_idx = max_seq_len
         sem_code: torch.Tensor = None
@@ -286,11 +309,15 @@ class SpeechGenerator:
                     spk_rate_weight=spk_rate_state.spk_rate_weight,
                     cur_spk_rate_cnt=spk_rate_state.cur_spk_rate_cnt,
                     target_spk_rate_cnt=spk_rate_state.target_spk_rate_cnt,
+                    global_pos=curr_pos_value,
                 )
 
+            # Single .item() read for this frame; both consumers below reuse it
+            # instead of issuing two separate GPU->CPU syncs.
+            pred_shift_int = int(pred_shift.item())
             spk_rate_state = update_speaking_rate_history(
                 spk_rate_state,
-                pred_shift,
+                pred_shift_int,
             )
 
             if idx >= self.config.audio_delay_frames:
@@ -319,7 +346,7 @@ class SpeechGenerator:
             eos_reached = frame_state.eos_idx <= idx
             if not eos_reached:
                 mimi_codes, frame_state = update_indices_and_tokens(
-                    pred_shift=pred_shift,
+                    pred_shift_int=pred_shift_int,
                     frame=frame,
                     idx=idx,
                     phone_seq_len=phone_seq_len,
@@ -345,6 +372,7 @@ class SpeechGenerator:
                 break
 
             curr_pos = curr_pos[:, -1:] + 1
+            curr_pos_value += 1
 
         if self.config.reset_streaming_state:
             self._mimi_stream_ctx.__exit__(None, None, None)

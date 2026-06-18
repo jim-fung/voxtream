@@ -24,6 +24,9 @@ class SinkAttention:
         self._sink_phone_emb_buf = []
         self._sink_audio_tokens_buf = []
         self._sink_pos_offset = 0
+        # Cached static buffers rebuilt only when seq_len/device changes.
+        self._sink_positions = None
+        self._sink_prompt_mask = None
 
     def get_context(
         self,
@@ -33,6 +36,7 @@ class SinkAttention:
         temp_former,
         temp_former_causal_mask: torch.Tensor,
         embed_audio_tokens: Callable[[torch.Tensor], torch.Tensor],
+        global_pos: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._sink_prompt_len is None:
             self._sink_prompt_len = int(input_pos.shape[1])
@@ -41,10 +45,16 @@ class SinkAttention:
             self._sink_phone_emb_buf = []
             self._sink_audio_tokens_buf = []
             self._sink_pos_offset = 0
+            # Invalidate cached buffers; they depend on prompt_len / device.
+            self._sink_positions = None
+            self._sink_prompt_mask = None
 
         local_input_pos = input_pos
         if input_pos.shape[1] == 1:
-            global_pos = int(input_pos.max().item())
+            # Avoid a per-frame GPU->CPU sync: global_pos is tracked on the host
+            # by the generator and passed in. Fall back to a read only if absent.
+            if global_pos is None:
+                global_pos = int(input_pos.max().item())
             local_pos = global_pos - self._sink_pos_offset
             if local_pos >= self.config.audio_window_size:
                 self._rebuild_temp_former_cache(
@@ -77,7 +87,19 @@ class SinkAttention:
 
         prompt_len = int(self._sink_prompt_len)
         max_seq_len = causal_mask.size(0)
-        positions = torch.arange(max_seq_len, device=input_pos.device).view(1, 1, -1)
+        # Reuse the static position grid / prompt mask across frames instead of
+        # reallocating a full arange + comparison every single token step.
+        if (
+            self._sink_positions is None
+            or self._sink_positions.size(-1) != max_seq_len
+            or self._sink_positions.device != input_pos.device
+        ):
+            self._sink_positions = torch.arange(
+                max_seq_len, device=input_pos.device
+            ).view(1, 1, -1)
+            self._sink_prompt_mask = self._sink_positions < prompt_len
+        positions = self._sink_positions
+
         pos = input_pos.unsqueeze(-1)
         causal = positions <= pos
 
@@ -86,10 +108,9 @@ class SinkAttention:
         )
         start = pos - (window - 1)
         start = torch.maximum(start, input_pos.new_full((), prompt_len))
-        prompt_mask = positions < prompt_len
         recent_mask = positions >= start
 
-        return causal & (prompt_mask | recent_mask)
+        return causal & (self._sink_prompt_mask | recent_mask)
 
     def _trim_sink_buffers(self) -> None:
         tail_budget = max(
