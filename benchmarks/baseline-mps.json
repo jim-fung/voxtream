@@ -1,0 +1,1031 @@
+{
+  "schema_version": "1.0.0",
+  "timestamp": "2026-07-22T16:34:02+0200",
+  "environment": {
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0",
+    "platform": "Darwin",
+    "machine": "arm64",
+    "processor": "arm",
+    "macos_version": "27.0",
+    "chip": "Apple M5 Pro",
+    "cpu_count": 15,
+    "memory_gb": 48.0
+  },
+  "backend": {
+    "device": "mps",
+    "dtype": "float16",
+    "compile_mode": null,
+    "cfg_gamma": 1.5,
+    "batch_size": 2
+  },
+  "placement": {
+    "generator_device": "mps",
+    "generator_dtype": "float16",
+    "mimi_device": "mps",
+    "mimi_dtype": "float16",
+    "speaker_encoder_device": "mps",
+    "speaker_encoder_dtype": "float16",
+    "sidon_device": "cpu",
+    "vad_device": "cpu"
+  },
+  "compile": false,
+  "cases": [
+    {
+      "case_id": "case-001",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_10119832.wav",
+      "text": "The stained glass offered a hypnotic atmosphere.",
+      "text_mode": "streaming",
+      "num_frames": 43,
+      "duration_sec": 11.069302791,
+      "request_to_first_packet_ms": 857.9565,
+      "prompt_prep_ms": 195.401416,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 644.4879159971606,
+      "frame_interval_stats": {
+        "count": 42,
+        "mean_ms": 243.13333397619044,
+        "median_ms": 226.8706245,
+        "p90_ms": 332.3612370999999,
+        "p95_ms": 392.1019406499999,
+        "p99_ms": 572.9243464999994,
+        "max_ms": 639.090249,
+        "min_ms": 190.268792,
+        "std_ms": 85.77239015993484
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 44,
+            "mean_ms": 193.55097536363638,
+            "median_ms": 199.02556249999998,
+            "p90_ms": 215.3965751,
+            "p95_ms": 223.0873687,
+            "p99_ms": 248.60318963,
+            "max_ms": 256.046042,
+            "min_ms": 167.432084,
+            "std_ms": 21.343218685382627
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 43,
+            "mean_ms": 0.42700376744186047,
+            "median_ms": 0.406833,
+            "p90_ms": 0.521208,
+            "p95_ms": 0.6329461,
+            "p99_ms": 0.8324256399999999,
+            "max_ms": 0.875458,
+            "min_ms": 0.303042,
+            "std_ms": 0.11192875719908608
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 43,
+            "mean_ms": 23.772970976744187,
+            "median_ms": 23.9365,
+            "p90_ms": 25.3080586,
+            "p95_ms": 26.4012164,
+            "p99_ms": 29.4309325,
+            "max_ms": 29.779375,
+            "min_ms": 20.96175,
+            "std_ms": 1.9337832680541915
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 44,
+            "mean_ms": 0.10345074999999998,
+            "median_ms": 0.099937,
+            "p90_ms": 0.1167624,
+            "p95_ms": 0.14004995,
+            "p99_ms": 0.17125463,
+            "max_ms": 0.187792,
+            "min_ms": 0.084333,
+            "std_ms": 0.01860935454174129
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 8,
+            "mean_ms": 152.96411975,
+            "median_ms": 96.208021,
+            "p90_ms": 289.1933876,
+            "p95_ms": 331.04377729999993,
+            "p99_ms": 364.52408905999994,
+            "max_ms": 372.894167,
+            "min_ms": 74.876416,
+            "std_ms": 99.20122313842577
+          }
+        }
+      ],
+      "rtf": 3.0391666747023804,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-002",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_103675.wav",
+      "text": "One by one, the campfires were extinguished, and the oasis fell as quiet as the desert.",
+      "text_mode": "streaming",
+      "num_frames": 81,
+      "duration_sec": 28.997742334,
+      "request_to_first_packet_ms": 6764.06075,
+      "prompt_prep_ms": 5742.448166,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 995.3537499968661,
+      "frame_interval_stats": {
+        "count": 80,
+        "mean_ms": 277.93042087500004,
+        "median_ms": 226.8275825,
+        "p90_ms": 430.04409050000027,
+        "p95_ms": 520.6181305999995,
+        "p99_ms": 909.8543265699958,
+        "max_ms": 1443.060416,
+        "min_ms": 188.273541,
+        "std_ms": 176.39259226068037
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 82,
+            "mean_ms": 197.876061,
+            "median_ms": 200.027,
+            "p90_ms": 228.99346670000003,
+            "p95_ms": 244.0504372,
+            "p99_ms": 274.09112678999986,
+            "max_ms": 326.08425,
+            "min_ms": 164.316625,
+            "std_ms": 26.994532428663486
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 81,
+            "mean_ms": 0.44073703703703704,
+            "median_ms": 0.415917,
+            "p90_ms": 0.495291,
+            "p95_ms": 0.72125,
+            "p99_ms": 0.8889912000000004,
+            "max_ms": 1.005792,
+            "min_ms": 0.31175,
+            "std_ms": 0.11077918545014957
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 81,
+            "mean_ms": 24.601597716049383,
+            "median_ms": 24.271167,
+            "p90_ms": 26.152916,
+            "p95_ms": 27.084541,
+            "p99_ms": 41.31753280000007,
+            "max_ms": 61.3465,
+            "min_ms": 20.914834,
+            "std_ms": 4.685564203719003
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 82,
+            "mean_ms": 0.15026770731707317,
+            "median_ms": 0.103375,
+            "p90_ms": 0.1572211,
+            "p95_ms": 0.1773848,
+            "p99_ms": 0.9103807699999943,
+            "max_ms": 2.952458,
+            "min_ms": 0.082875,
+            "std_ms": 0.31448358686581324
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 17,
+            "mean_ms": 284.05551229411765,
+            "median_ms": 189.892667,
+            "p90_ms": 485.2659,
+            "p95_ms": 658.8338667999996,
+            "p99_ms": 1045.81864056,
+            "max_ms": 1142.564834,
+            "min_ms": 111.442834,
+            "std_ms": 248.67743272010372
+          }
+        }
+      ],
+      "rtf": 3.4741302609375007,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-003",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_103675.wav",
+      "text": "The boy knew the desert sensed his fear.",
+      "text_mode": "streaming",
+      "num_frames": 37,
+      "duration_sec": 10.344870584,
+      "request_to_first_packet_ms": 919.721958,
+      "prompt_prep_ms": 217.196084,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 686.7580839971197,
+      "frame_interval_stats": {
+        "count": 36,
+        "mean_ms": 261.82396597222225,
+        "median_ms": 235.95495749999998,
+        "p90_ms": 357.2125205,
+        "p95_ms": 378.45860300000004,
+        "p99_ms": 586.4066659999996,
+        "max_ms": 678.961541,
+        "min_ms": 192.913083,
+        "std_ms": 90.53920868569477
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 38,
+            "mean_ms": 207.30142981578948,
+            "median_ms": 208.4826875,
+            "p90_ms": 249.1875295,
+            "p95_ms": 266.20975179999994,
+            "p99_ms": 274.60015646,
+            "max_ms": 275.072292,
+            "min_ms": 168.583083,
+            "std_ms": 28.986547745446522
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 37,
+            "mean_ms": 0.46228137837837835,
+            "median_ms": 0.405333,
+            "p90_ms": 0.6659749999999998,
+            "p95_ms": 0.8054838,
+            "p99_ms": 0.8280029999999999,
+            "max_ms": 0.833583,
+            "min_ms": 0.334666,
+            "std_ms": 0.13719626877212063
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 37,
+            "mean_ms": 24.927623864864866,
+            "median_ms": 24.991292,
+            "p90_ms": 27.505708,
+            "p95_ms": 28.6108998,
+            "p99_ms": 32.748547,
+            "max_ms": 34.821292,
+            "min_ms": 21.5055,
+            "std_ms": 2.5155243574859476
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 38,
+            "mean_ms": 0.11523676315789473,
+            "median_ms": 0.11172950000000001,
+            "p90_ms": 0.14012940000000004,
+            "p95_ms": 0.14855179999999996,
+            "p99_ms": 0.20341375000000017,
+            "max_ms": 0.22825,
+            "min_ms": 0.067708,
+            "std_ms": 0.0261123671783014
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 9,
+            "mean_ms": 136.85057422222224,
+            "median_ms": 110.359958,
+            "p90_ms": 234.09230000000005,
+            "p95_ms": 326.2603999999999,
+            "p99_ms": 399.99487999999997,
+            "max_ms": 418.4285,
+            "min_ms": 37.255417,
+            "std_ms": 108.14848096622035
+          }
+        }
+      ],
+      "rtf": 3.2727995746527783,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-004",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_10933823.wav",
+      "text": "When it comes to the crunch, our company will become insolvent.",
+      "text_mode": "streaming",
+      "num_frames": 46,
+      "duration_sec": 19.229706875,
+      "request_to_first_packet_ms": 7833.622792,
+      "prompt_prep_ms": 6687.083125,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 1128.2492079990334,
+      "frame_interval_stats": {
+        "count": 45,
+        "mean_ms": 253.24547368888892,
+        "median_ms": 230.659584,
+        "p90_ms": 392.5369578,
+        "p95_ms": 430.77459139999996,
+        "p99_ms": 447.33054296000006,
+        "max_ms": 452.248166,
+        "min_ms": 183.614917,
+        "std_ms": 76.69233323620843
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 47,
+            "mean_ms": 198.44095738297872,
+            "median_ms": 203.4615,
+            "p90_ms": 216.6927334,
+            "p95_ms": 227.14496259999999,
+            "p99_ms": 280.57493286,
+            "max_ms": 290.097834,
+            "min_ms": 162.891708,
+            "std_ms": 25.17694218573411
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 46,
+            "mean_ms": 0.4294973478260869,
+            "median_ms": 0.42433299999999996,
+            "p90_ms": 0.496875,
+            "p95_ms": 0.52938575,
+            "p99_ms": 0.739846349999999,
+            "max_ms": 0.897084,
+            "min_ms": 0.322375,
+            "std_ms": 0.08783144784267129
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 46,
+            "mean_ms": 23.999509913043475,
+            "median_ms": 24.0582295,
+            "p90_ms": 26.112395499999998,
+            "p95_ms": 27.0229785,
+            "p99_ms": 30.6619641,
+            "max_ms": 30.734208,
+            "min_ms": 18.860083,
+            "std_ms": 2.2384115232516604
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 47,
+            "mean_ms": 0.1825194893617021,
+            "median_ms": 0.108167,
+            "p90_ms": 0.13519159999999997,
+            "p95_ms": 0.15807939999999995,
+            "p99_ms": 1.982259219999997,
+            "max_ms": 3.518334,
+            "min_ms": 0.058375,
+            "std_ms": 0.49229398111070216
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 12,
+            "mean_ms": 165.88088533333334,
+            "median_ms": 153.8175415,
+            "p90_ms": 207.284808,
+            "p95_ms": 321.3847204999998,
+            "p99_ms": 432.90921050000014,
+            "max_ms": 460.790333,
+            "min_ms": 40.576917,
+            "std_ms": 103.45339079381219
+          }
+        }
+      ],
+      "rtf": 3.1655684211111117,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-005",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_10933823.wav",
+      "text": "The primary coil has fifty turns.",
+      "text_mode": "streaming",
+      "num_frames": 35,
+      "duration_sec": 9.227255583,
+      "request_to_first_packet_ms": 886.928667,
+      "prompt_prep_ms": 210.482416,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 661.5132090009865,
+      "frame_interval_stats": {
+        "count": 34,
+        "mean_ms": 245.31104247058823,
+        "median_ms": 230.3531665,
+        "p90_ms": 385.98054999999994,
+        "p95_ms": 421.2351998999999,
+        "p99_ms": 459.32288072,
+        "max_ms": 462.381458,
+        "min_ms": 195.502542,
+        "std_ms": 73.90920550419568
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 36,
+            "mean_ms": 199.23097438888888,
+            "median_ms": 204.1746875,
+            "p90_ms": 232.77125,
+            "p95_ms": 241.56614575,
+            "p99_ms": 248.49274319999998,
+            "max_ms": 251.899541,
+            "min_ms": 171.561208,
+            "std_ms": 23.616383027322954
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 35,
+            "mean_ms": 0.4366262,
+            "median_ms": 0.409291,
+            "p90_ms": 0.48501679999999997,
+            "p95_ms": 0.6344170999999992,
+            "p99_ms": 0.9261612799999996,
+            "max_ms": 0.965417,
+            "min_ms": 0.286334,
+            "std_ms": 0.12633951702067386
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 35,
+            "mean_ms": 24.35357511428571,
+            "median_ms": 24.444791,
+            "p90_ms": 26.953350200000003,
+            "p95_ms": 27.3819963,
+            "p99_ms": 33.671159999999965,
+            "max_ms": 36.784625,
+            "min_ms": 20.847083,
+            "std_ms": 2.7910312494197838
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 36,
+            "mean_ms": 0.10975586111111112,
+            "median_ms": 0.107771,
+            "p90_ms": 0.12412500000000001,
+            "p95_ms": 0.13501000000000002,
+            "p99_ms": 0.17085054999999993,
+            "max_ms": 0.185959,
+            "min_ms": 0.090167,
+            "std_ms": 0.01716032032068422
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 7,
+            "mean_ms": 128.86554728571429,
+            "median_ms": 124.251708,
+            "p90_ms": 193.34313300000002,
+            "p95_ms": 202.26835799999998,
+            "p99_ms": 209.40853799999996,
+            "max_ms": 211.193583,
+            "min_ms": 45.926791,
+            "std_ms": 50.142161236240355
+          }
+        }
+      ],
+      "rtf": 3.066388030882353,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-006",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_120405.wav",
+      "text": "I'm never more aware of a room's acoustics than when I'm trying to enjoy a snack I have no intention of sharing.",
+      "text_mode": "streaming",
+      "num_frames": 127,
+      "duration_sec": 37.522676792,
+      "request_to_first_packet_ms": 7233.639334,
+      "prompt_prep_ms": 6082.432166,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 1126.591708001797,
+      "frame_interval_stats": {
+        "count": 126,
+        "mean_ms": 240.39187180158726,
+        "median_ms": 228.987187,
+        "p90_ms": 359.3428325,
+        "p95_ms": 399.17811425,
+        "p99_ms": 422.098698,
+        "max_ms": 450.174875,
+        "min_ms": 188.983792,
+        "std_ms": 61.65296883756908
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 128,
+            "mean_ms": 200.8084606171875,
+            "median_ms": 201.6172505,
+            "p90_ms": 226.56119189999998,
+            "p95_ms": 254.05421644999996,
+            "p99_ms": 272.67637952000007,
+            "max_ms": 606.638708,
+            "min_ms": 164.537125,
+            "std_ms": 43.3840688433508
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 127,
+            "mean_ms": 0.43329985826771655,
+            "median_ms": 0.413708,
+            "p90_ms": 0.5061832,
+            "p95_ms": 0.5862835999999997,
+            "p99_ms": 0.8964040799999997,
+            "max_ms": 1.036625,
+            "min_ms": 0.322666,
+            "std_ms": 0.10381371318332201
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 127,
+            "mean_ms": 23.85450195275591,
+            "median_ms": 24.072209,
+            "p90_ms": 25.94545,
+            "p95_ms": 27.3517876,
+            "p99_ms": 29.04564749999999,
+            "max_ms": 48.666083,
+            "min_ms": 18.171083,
+            "std_ms": 2.993840955362552
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 128,
+            "mean_ms": 0.143218140625,
+            "median_ms": 0.10335449999999999,
+            "p90_ms": 0.11977049999999999,
+            "p95_ms": 0.1356398,
+            "p99_ms": 0.3510262700000007,
+            "max_ms": 4.8145,
+            "min_ms": 0.057083,
+            "std_ms": 0.4157649614754135
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 23,
+            "mean_ms": 104.6041864347826,
+            "median_ms": 112.695791,
+            "p90_ms": 132.2756744,
+            "p95_ms": 136.0155797,
+            "p99_ms": 204.0745929600001,
+            "max_ms": 223.155541,
+            "min_ms": 17.837333,
+            "std_ms": 46.56096454733235
+          }
+        }
+      ],
+      "rtf": 3.004898397519841,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-007",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_120405.wav",
+      "text": "The only shadow was that of the few scattered pine trees.",
+      "text_mode": "streaming",
+      "num_frames": 61,
+      "duration_sec": 15.402121209,
+      "request_to_first_packet_ms": 850.393792,
+      "prompt_prep_ms": 217.036083,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 614.1846669997904,
+      "frame_interval_stats": {
+        "count": 60,
+        "mean_ms": 242.53464456666669,
+        "median_ms": 230.10845849999998,
+        "p90_ms": 344.3154033,
+        "p95_ms": 399.87858239999997,
+        "p99_ms": 438.0689651599997,
+        "max_ms": 483.386792,
+        "min_ms": 191.135667,
+        "std_ms": 63.55598639317962
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 62,
+            "mean_ms": 200.18301882258066,
+            "median_ms": 203.44593700000001,
+            "p90_ms": 235.49936219999998,
+            "p95_ms": 244.14265594999998,
+            "p99_ms": 266.213866,
+            "max_ms": 266.964166,
+            "min_ms": 168.494209,
+            "std_ms": 25.464559989618607
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 61,
+            "mean_ms": 0.41253900000000004,
+            "median_ms": 0.395959,
+            "p90_ms": 0.458584,
+            "p95_ms": 0.498333,
+            "p99_ms": 0.7437083999999999,
+            "max_ms": 0.778083,
+            "min_ms": 0.306917,
+            "std_ms": 0.0789937492995075
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 61,
+            "mean_ms": 24.664577131147535,
+            "median_ms": 24.764708,
+            "p90_ms": 26.851542,
+            "p95_ms": 28.019791,
+            "p99_ms": 31.32684219999999,
+            "max_ms": 35.735542,
+            "min_ms": 20.395292,
+            "std_ms": 2.309188485916973
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 62,
+            "mean_ms": 0.10756191935483869,
+            "median_ms": 0.102271,
+            "p90_ms": 0.1238583,
+            "p95_ms": 0.13214164999999997,
+            "p99_ms": 0.20747625000000003,
+            "max_ms": 0.25925,
+            "min_ms": 0.063875,
+            "std_ms": 0.025353199340198047
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 12,
+            "mean_ms": 92.98104875,
+            "median_ms": 108.509271,
+            "p90_ms": 111.3170166,
+            "p95_ms": 159.98729374999994,
+            "p99_ms": 207.44365875000005,
+            "max_ms": 219.30775,
+            "min_ms": 19.785125,
+            "std_ms": 53.02592918540136
+          }
+        }
+      ],
+      "rtf": 3.0316830570833337,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-008",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_1205005.wav",
+      "text": "The work of the tailor is seen on each side.",
+      "text_mode": "streaming",
+      "num_frames": 37,
+      "duration_sec": 11.396548958,
+      "request_to_first_packet_ms": 2454.588708,
+      "prompt_prep_ms": 1308.61125,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 1124.5584589996724,
+      "frame_interval_stats": {
+        "count": 36,
+        "mean_ms": 248.39135486111113,
+        "median_ms": 228.842666,
+        "p90_ms": 373.13768749999997,
+        "p95_ms": 403.74244675,
+        "p99_ms": 444.7652396999999,
+        "max_ms": 465.504125,
+        "min_ms": 187.376624,
+        "std_ms": 71.095360954048
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 38,
+            "mean_ms": 211.27974015789476,
+            "median_ms": 202.359167,
+            "p90_ms": 231.0070957,
+            "p95_ms": 241.12997054999994,
+            "p99_ms": 545.9554039600011,
+            "max_ms": 712.707667,
+            "min_ms": 166.634333,
+            "std_ms": 85.59590661045472
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 37,
+            "mean_ms": 0.4292162162162162,
+            "median_ms": 0.417,
+            "p90_ms": 0.5341659999999999,
+            "p95_ms": 0.5822837999999996,
+            "p99_ms": 0.675443,
+            "max_ms": 0.678458,
+            "min_ms": 0.32575,
+            "std_ms": 0.07946775436756422
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 37,
+            "mean_ms": 24.101328864864865,
+            "median_ms": 24.40525,
+            "p90_ms": 26.8036084,
+            "p95_ms": 28.048541399999998,
+            "p99_ms": 30.630541880000003,
+            "max_ms": 31.964042,
+            "min_ms": 18.708291,
+            "std_ms": 2.4817719700995484
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 38,
+            "mean_ms": 0.17689476315789476,
+            "median_ms": 0.10410449999999999,
+            "p90_ms": 0.118975,
+            "p95_ms": 0.12851064999999992,
+            "p99_ms": 1.893199460000007,
+            "max_ms": 2.9035,
+            "min_ms": 0.061208,
+            "std_ms": 0.44859799938864703
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 11,
+            "mean_ms": 96.46222327272727,
+            "median_ms": 116.595,
+            "p90_ms": 141.481041,
+            "p95_ms": 173.327979,
+            "p99_ms": 198.8055294,
+            "max_ms": 205.174917,
+            "min_ms": 18.480291,
+            "std_ms": 58.73724757266773
+          }
+        }
+      ],
+      "rtf": 3.104891935763889,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-009",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_1205005.wav",
+      "text": "NASA plans to launch the rocket tomorrow.",
+      "text_mode": "streaming",
+      "num_frames": 35,
+      "duration_sec": 9.400656333,
+      "request_to_first_packet_ms": 997.138833,
+      "prompt_prep_ms": 184.727125,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 787.8509160000249,
+      "frame_interval_stats": {
+        "count": 34,
+        "mean_ms": 247.19467847058823,
+        "median_ms": 233.33529099999998,
+        "p90_ms": 353.0498493,
+        "p95_ms": 395.762106,
+        "p99_ms": 457.43896584000015,
+        "max_ms": 484.677084,
+        "min_ms": 178.78675,
+        "std_ms": 68.30778077458882
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 36,
+            "mean_ms": 204.34493050000003,
+            "median_ms": 206.77081199999998,
+            "p90_ms": 243.654083,
+            "p95_ms": 252.41061425,
+            "p99_ms": 276.22135864999996,
+            "max_ms": 287.683334,
+            "min_ms": 159.465,
+            "std_ms": 29.191497553492223
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 35,
+            "mean_ms": 0.4339024,
+            "median_ms": 0.398625,
+            "p90_ms": 0.5101836000000001,
+            "p95_ms": 0.5995837999999993,
+            "p99_ms": 1.0431920599999986,
+            "max_ms": 1.181416,
+            "min_ms": 0.320042,
+            "std_ms": 0.15196645674869927
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 35,
+            "mean_ms": 24.672242914285714,
+            "median_ms": 25.134292,
+            "p90_ms": 27.2963248,
+            "p95_ms": 27.564537299999998,
+            "p99_ms": 32.36336121999998,
+            "max_ms": 34.817708,
+            "min_ms": 17.50025,
+            "std_ms": 2.7269725659340707
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 36,
+            "mean_ms": 0.10610997222222222,
+            "median_ms": 0.1050835,
+            "p90_ms": 0.119979,
+            "p95_ms": 0.130958,
+            "p99_ms": 0.1493205,
+            "max_ms": 0.153958,
+            "min_ms": 0.063,
+            "std_ms": 0.016792927969975453
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 8,
+            "mean_ms": 112.05135412499999,
+            "median_ms": 120.5013335,
+            "p90_ms": 154.60736239999997,
+            "p95_ms": 189.56578519999994,
+            "p99_ms": 217.53252343999995,
+            "max_ms": 224.524208,
+            "min_ms": 22.338375,
+            "std_ms": 57.13059565083727
+          }
+        }
+      ],
+      "rtf": 3.089933480882353,
+      "peak_memory_mb": null
+    },
+    {
+      "case_id": "case-010",
+      "prompt_audio": "/Users/dekal/tooling/voxtream/assets/benchmark/common_voice_en_123125.wav",
+      "text": "After all, who doesn’t want to overcome new challenges and achieve great heights?",
+      "text_mode": "streaming",
+      "num_frames": 165,
+      "duration_sec": 41.454125875,
+      "request_to_first_packet_ms": 2712.936084,
+      "prompt_prep_ms": 1755.408958,
+      "text_prep_ms": 0.0,
+      "first_frame_gen_time_ms": 935.3297909983667,
+      "frame_interval_stats": {
+        "count": 164,
+        "mean_ms": 236.22818187804876,
+        "median_ms": 231.685979,
+        "p90_ms": 248.37077010000002,
+        "p95_ms": 400.9746884,
+        "p99_ms": 495.85685720000004,
+        "max_ms": 523.329957,
+        "min_ms": 192.805791,
+        "std_ms": 62.92484395044012
+      },
+      "stage_breakdowns": [
+        {
+          "stage_name": "generate_frame",
+          "stats": {
+            "count": 166,
+            "mean_ms": 197.19605269879517,
+            "median_ms": 203.8791875,
+            "p90_ms": 216.9665625,
+            "p95_ms": 229.851969,
+            "p99_ms": 267.7235060499999,
+            "max_ms": 310.485625,
+            "min_ms": 169.739708,
+            "std_ms": 22.90495470604627
+          }
+        },
+        {
+          "stage_name": "index_update",
+          "stats": {
+            "count": 165,
+            "mean_ms": 0.4386684303030303,
+            "median_ms": 0.421834,
+            "p90_ms": 0.490975,
+            "p95_ms": 0.6074999999999996,
+            "p99_ms": 0.8693088799999995,
+            "max_ms": 0.92225,
+            "min_ms": 0.280958,
+            "std_ms": 0.0943720867581167
+          }
+        },
+        {
+          "stage_name": "mimi_decode",
+          "stats": {
+            "count": 165,
+            "mean_ms": 24.1953072969697,
+            "median_ms": 24.483167,
+            "p90_ms": 26.151575,
+            "p95_ms": 28.3530584,
+            "p99_ms": 31.913856759999977,
+            "max_ms": 33.029709,
+            "min_ms": 20.7325,
+            "std_ms": 2.155192640305237
+          }
+        },
+        {
+          "stage_name": "phone_reorder",
+          "stats": {
+            "count": 166,
+            "mean_ms": 0.13112274096385543,
+            "median_ms": 0.10439599999999999,
+            "p90_ms": 0.1380835,
+            "p95_ms": 0.1738125,
+            "p99_ms": 0.21959154999999975,
+            "max_ms": 3.520584,
+            "min_ms": 0.071334,
+            "std_ms": 0.2649807258631749
+          }
+        },
+        {
+          "stage_name": "streaming_text",
+          "stats": {
+            "count": 14,
+            "mean_ms": 185.04444657142855,
+            "median_ms": 212.80877099999998,
+            "p90_ms": 244.16519190000002,
+            "p95_ms": 251.40476074999998,
+            "p99_ms": 255.11008574999997,
+            "max_ms": 256.036417,
+            "min_ms": 30.863208,
+            "std_ms": 66.65487909636191
+          }
+        }
+      ],
+      "rtf": 2.9528522734756093,
+      "peak_memory_mb": null
+    }
+  ],
+  "aggregate": {
+    "fpl_ms": {
+      "mean": 3151.0987418000004,
+      "min": 850.393792,
+      "max": 7833.622792
+    },
+    "rtf": {
+      "mean": 3.1202312107011148,
+      "min": 2.9528522734756093,
+      "max": 3.4741302609375007
+    },
+    "frame_interval": {
+      "count": 657,
+      "mean_ms": 247.3940676164384,
+      "median_ms": 230.071167,
+      "p90_ms": 366.8055074,
+      "p95_ms": 415.05324959999984,
+      "p99_ms": 517.0603140399994,
+      "max_ms": 1443.060416,
+      "min_ms": 178.78675,
+      "std_ms": 90.38678041227543
+    },
+    "prompt_prep_ms": {
+      "mean": 2260.0826789
+    }
+  }
+}
