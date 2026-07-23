@@ -23,7 +23,7 @@ class SpeakingRateRuntimeState:
 
 
 def decode_audio_frame(
-    mimi: MimiModel,
+    mimi,
     frame: torch.Tensor,
     sem_code: torch.Tensor,
     mimi_vocab_size: int,
@@ -33,13 +33,16 @@ def decode_audio_frame(
     audio_frame = torch.clamp(audio_frame, 0, int(mimi_vocab_size - 1)).to(torch.int64)
     sem_code = frame[:, :1]
 
-    audio_frame = mimi.decode(audio_frame.unsqueeze(-1)).squeeze()
-    audio_frame = audio_frame.to(dtype=torch.float32).cpu().numpy()
+    decoded = mimi.decode(audio_frame.unsqueeze(-1)).squeeze()
+    if isinstance(decoded, np.ndarray):
+        audio_frame = decoded.astype(np.float32)
+    else:
+        audio_frame = decoded.to(dtype=torch.float32).cpu().numpy()
     return audio_frame, sem_code
 
 
 def update_indices_and_tokens(
-    pred_shift: torch.Tensor,
+    pred_shift_int: int,
     frame: torch.Tensor,
     idx: int,
     phone_seq_len: int,
@@ -47,7 +50,6 @@ def update_indices_and_tokens(
     ctx: GenerationContext,
 ) -> Tuple[torch.Tensor, FrameState]:
     """Update phone embedding indices, audio tokens, and EOS logic."""
-    pred_shift_int = int(pred_shift.item())
     shift, num_tokens = ctx.phoneme_index_map[str(pred_shift_int)]
 
     start = frame_state.phone_emb_max_idx + shift
@@ -219,12 +221,12 @@ def update_speaking_rate_params(
 
 def update_speaking_rate_history(
     state: SpeakingRateRuntimeState,
-    pred_shift: torch.Tensor,
+    pred_shift_int: int,
 ) -> SpeakingRateRuntimeState:
     if state.spk_rate_history is None or state.cur_spk_rate_cnt is None:
         return state
 
-    state.spk_rate_history.append(int(pred_shift.item()))
+    state.spk_rate_history.append(pred_shift_int)
     if len(state.spk_rate_history) > state.spk_rate_window_frames:
         dropped = state.spk_rate_history.popleft()
         state.cur_spk_rate_cnt[dropped] -= 1

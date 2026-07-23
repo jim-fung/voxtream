@@ -1,0 +1,339 @@
+"""Torch-facing adapter for the validated MLX transformer bundle.
+
+Prompt preparation, semantic sampling, and speaker/VAD helpers remain in
+Torch during this migration. This adapter moves the three autoregressive
+transformers to MLX while preserving VoXtream's sink-window and
+codebook-cache semantics. Audio codec decode is handled separately by
+:class:`voxtream.backends.mlx.mimi.MLXMimiAdapter`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import mlx.core as mx
+import numpy as np
+import torch
+
+from voxtream.backends.mlx.model import MLXTransformerBundle
+from voxtream.config import SpeechGeneratorConfig
+from voxtream.utils.model import (
+    create_dynamic_la_masks,
+    create_mask,
+    get_mask,
+    sample_semantic_token,
+)
+
+
+def _to_mx(tensor: torch.Tensor) -> mx.array:
+    """Materialize a Torch value for the MLX runtime boundary."""
+    return mx.array(tensor.detach().cpu().numpy())
+
+
+def _to_torch(value: mx.array, *, device: str, dtype: torch.dtype) -> torch.Tensor:
+    return torch.from_numpy(np.array(value)).to(device=device, dtype=dtype)
+
+
+@dataclass
+class _TemporalSink:
+    """MLX equivalent of the Torch temporal prompt-and-tail cache policy."""
+
+    audio_window_size: int
+    prompt_len: int | None = None
+    prompt_phone: torch.Tensor | None = None
+    prompt_audio: torch.Tensor | None = None
+    phone_tail: list[torch.Tensor] | None = None
+    audio_tail: list[torch.Tensor] | None = None
+    pos_offset: int = 0
+
+    def __post_init__(self) -> None:
+        self.phone_tail = []
+        self.audio_tail = []
+
+    def reset(self) -> None:
+        self.prompt_len = None
+        self.prompt_phone = None
+        self.prompt_audio = None
+        self.phone_tail = []
+        self.audio_tail = []
+        self.pos_offset = 0
+
+    def _mask(self, positions: torch.Tensor) -> torch.Tensor:
+        assert self.prompt_len is not None
+        max_seq_len = self.audio_window_size
+        keys = torch.arange(max_seq_len, device=positions.device).view(1, 1, -1)
+        pos = positions.unsqueeze(-1)
+        causal = keys <= pos
+        window = max(1, self.audio_window_size - self.prompt_len)
+        start = torch.maximum(pos - (window - 1), positions.new_full((), self.prompt_len))
+        return causal & ((keys < self.prompt_len) | (keys >= start))
+
+    def _trim(self) -> None:
+        assert self.prompt_len is not None
+        tail_limit = min(
+            self.audio_window_size // 2,
+            max(0, self.audio_window_size - self.prompt_len - 1),
+        )
+        if tail_limit <= 0:
+            self.phone_tail = []
+            self.audio_tail = []
+        else:
+            self.phone_tail = self.phone_tail[-tail_limit:]
+            self.audio_tail = self.audio_tail[-tail_limit:]
+
+    def append(self, phone: torch.Tensor, audio: torch.Tensor) -> None:
+        if self.prompt_len is None:
+            return
+        self.phone_tail.append(phone.detach())
+        self.audio_tail.append(audio.detach())
+        self._trim()
+
+    def context(
+        self,
+        *,
+        positions: torch.Tensor,
+        phone: torch.Tensor,
+        audio: torch.Tensor,
+        global_pos: int | None,
+        rebuild,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.prompt_len is None:
+            self.prompt_len = int(positions.shape[1])
+            self.prompt_phone = phone.detach()
+            self.prompt_audio = audio.detach()
+
+        local_positions = positions
+        if positions.shape[1] == 1:
+            if global_pos is None:
+                global_pos = int(positions[0, -1].item())
+            local_pos = global_pos - self.pos_offset
+            if local_pos >= self.audio_window_size:
+                self._trim()
+                assert self.prompt_phone is not None and self.prompt_audio is not None
+                if self.phone_tail:
+                    cached_phone = torch.cat([self.prompt_phone, *self.phone_tail], dim=1)
+                    cached_audio = torch.cat([self.prompt_audio, *self.audio_tail], dim=2)
+                else:
+                    cached_phone, cached_audio = self.prompt_phone, self.prompt_audio
+                rebuild(cached_phone, cached_audio)
+                self.pos_offset = global_pos - cached_phone.shape[1]
+            local_positions = positions - self.pos_offset
+        # Torch's KV cache is preallocated to 625 slots, so its mask carries
+        # that full key axis. MLX only retains populated K/V entries.
+        active_keys = int(local_positions.max().item()) + 1
+        return local_positions, self._mask(local_positions)[..., :active_keys]
+
+
+class MLXModelAdapter:
+    """Drop-in frame-model surface backed by ``MLXTransformerBundle``."""
+
+    def __init__(
+        self,
+        config: SpeechGeneratorConfig,
+        weights_path: str,
+        *,
+        device: str,
+        dtype: torch.dtype,
+        quantize: int = 0,
+        quantize_bits: int = 8,
+        model_config_params: dict | None = None,
+    ) -> None:
+        from dataclasses import fields as _dc_fields
+
+        from voxtream.model import ModelConfig
+
+        self.config = config
+        self.device = device
+        self.dtype = dtype
+        self.bundle = MLXTransformerBundle(
+            weights_path,
+            quantize=quantize,
+            quantize_bits=quantize_bits,
+        )
+        if model_config_params is None:
+            raise ValueError(
+                "MLXModelAdapter requires model_config_params from "
+                "load_generator_assets() so window/lookahead settings match "
+                "the checkpoint; refusing to fall back to hardcoded values."
+            )
+        field_names = {f.name for f in _dc_fields(ModelConfig)}
+        model_config = ModelConfig(
+            **{k: v for k, v in model_config_params.items() if k in field_names}
+        )
+        self.model_config = model_config
+        self.audio_window_size = model_config.audio_window_size
+        self.phone_window_size = model_config.phone_window_size
+        self.max_look_ahead = model_config.max_look_ahead
+        self.num_phone_states = model_config.num_phone_states
+        self.phone_former_mask = create_dynamic_la_masks(
+            self.max_look_ahead, self.phone_window_size, 2048
+        )
+        self.temp_former_causal_mask = create_mask(
+            self.audio_window_size, self.audio_window_size
+        )
+        self.dep_former_causal_mask = create_mask(
+            config.num_codebooks, self.audio_window_size
+        )
+        self.sink = _TemporalSink(self.audio_window_size)
+        self._batch_arange_cache: tuple[int, torch.device, torch.Tensor] | None = None
+
+    def reset_caches(self) -> None:
+        self.bundle.reset()
+        self.sink.reset()
+
+    def _batch_arange(self, batch_size: int, device: torch.device) -> torch.Tensor:
+        cached = self._batch_arange_cache
+        if cached is not None and cached[0] == batch_size and cached[1] == device:
+            return cached[2]
+        indices = torch.arange(batch_size, device=device)
+        self._batch_arange_cache = (batch_size, device, indices)
+        return indices
+
+    def reorder_phone_emb(
+        self, phone_emb: torch.Tensor, phoneme_embedding_indices: torch.Tensor
+    ) -> torch.Tensor:
+        batch, sequence, phones = phoneme_embedding_indices.shape
+        batch_indices = self._batch_arange(batch, phoneme_embedding_indices.device)
+        batch_indices = batch_indices.view(batch, 1, 1).expand(batch, sequence, phones)
+        return phone_emb[batch_indices, phoneme_embedding_indices].sum(dim=2)
+
+    def extract_phoneme_embeddings(
+        self,
+        phone_tokens: torch.Tensor,
+        input_pos: torch.Tensor | None = None,
+        phoneme_embedding_indices: torch.Tensor | None = None,
+        prompt_len: int | None = None,
+    ) -> torch.Tensor:
+        if input_pos is None:
+            input_pos = torch.arange(phone_tokens.shape[1], device=phone_tokens.device)[None]
+        sequence = phone_tokens.shape[1] - (prompt_len or 0)
+        mask_index = min(sequence // self.max_look_ahead, self.max_look_ahead - 1)
+        mask = get_mask(
+            self.phone_former_mask[mask_index].to(phone_tokens.device), input_pos
+        )
+        hidden = self.bundle.phone(_to_mx(phone_tokens), _to_mx(input_pos), _to_mx(mask))
+        phone_emb = _to_torch(hidden, device=self.device, dtype=self.dtype)
+        if phoneme_embedding_indices is not None:
+            phone_emb = self.reorder_phone_emb(phone_emb, phoneme_embedding_indices)
+        return phone_emb
+
+    def project_speaker(self, speaker: torch.Tensor) -> mx.array:
+        return _to_mx(speaker) @ self.bundle.spk_emb_proj.T
+
+    def _audio_embeddings(self, tokens: torch.Tensor) -> mx.array:
+        shifts = torch.arange(self.config.num_codebooks, device=tokens.device).view(1, -1, 1)
+        # The checkpoint's codebooks include two special entries beyond Mimi.
+        shifted = tokens + 2050 * shifts
+        return self.bundle.audio_embeddings[_to_mx(shifted)]
+
+    def _temporal_hidden(self, phone: torch.Tensor, audio: torch.Tensor) -> mx.array:
+        audio_emb = self._audio_embeddings(audio)
+        return _to_mx(phone) + mx.sum(audio_emb, axis=1)
+
+    def _rebuild_temporal(self, phone: torch.Tensor, audio: torch.Tensor) -> None:
+        positions = torch.arange(phone.shape[1], device=phone.device)[None].repeat(phone.size(0), 1)
+        _, mask = self.sink.context(
+            positions=positions,
+            phone=phone,
+            audio=audio,
+            global_pos=None,
+            rebuild=lambda *_: None,
+        )
+        self.bundle.temp_former.reset()
+        self.bundle.temporal(
+            self._temporal_hidden(phone, audio), _to_mx(positions), _to_mx(mask)
+        )
+
+    def generate_frame(
+        self,
+        *,
+        config: SpeechGeneratorConfig,
+        phone_emb: torch.Tensor,
+        audio_tokens: torch.Tensor,
+        input_pos: torch.Tensor,
+        spk_embeddings: mx.array | None,
+        cfg_gamma: float,
+        spk_rate_weight: float,
+        cur_spk_rate_cnt: torch.Tensor,
+        target_spk_rate_cnt: torch.Tensor,
+        global_pos: int | None = None,
+        capture=None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        local_pos, mask = self.sink.context(
+            positions=input_pos,
+            phone=phone_emb,
+            audio=audio_tokens,
+            global_pos=global_pos,
+            rebuild=self._rebuild_temporal,
+        )
+        temporal = self.bundle.temporal(
+            self._temporal_hidden(phone_emb, audio_tokens),
+            _to_mx(local_pos),
+            _to_mx(mask),
+        )
+        last_hidden = temporal[:, -1, :]
+        c0_logits = _to_torch(
+            self.bundle.semantic_logits(last_hidden), device=self.device, dtype=torch.float32
+        )
+        c0_sample, pred_shift, cur_spk_rate_cnt = sample_semantic_token(
+            config=config,
+            logits=c0_logits,
+            cfg_gamma=cfg_gamma,
+            cur_spk_rate_cnt=cur_spk_rate_cnt,
+            target_spk_rate_cnt=target_spk_rate_cnt,
+            spk_rate_weight=spk_rate_weight,
+            num_states=self.num_phone_states,
+            codebook_size=self.config.mimi_vocab_size + 2,
+        )
+        if capture is not None:
+            capture("c0_logits", c0_logits)
+            capture("c0_sample", c0_sample)
+            capture("pred_shift", pred_shift)
+
+        c0_embed = self.bundle.audio_embedding(_to_mx(c0_sample), 0)
+        c0_embed = mx.repeat(c0_embed, temporal.shape[0], axis=0)
+        if spk_embeddings is not None:
+            last_hidden = last_hidden + spk_embeddings * config.spk_proj_weight
+        current = mx.concatenate([last_hidden[:, None, :], c0_embed], axis=1)
+
+        self.bundle.dep_former.reset()
+        cfg_ac = config.cfg_ac_gamma
+        depth_step = 0
+        depth_samples: list[mx.array] = []
+
+        for codebook in range(1, config.num_codebooks):
+            seq_len = current.shape[1]
+            positions = mx.arange(depth_step, depth_step + seq_len)[None, :]
+            depth_step += seq_len
+
+            depth_h = self.bundle.depth(current, positions)[:, -1, :]
+            logits = depth_h @ self.bundle.audio_head[codebook - 1]
+
+            if cfg_ac is not None:
+                cond = logits[0:1]
+                uncond = logits[1:2]
+                logits = cond * cfg_ac + (1.0 - cfg_ac) * uncond
+            ci_idx = mx.argmax(logits, axis=-1)
+            ci_sample = ci_idx[:, None]
+
+            if capture is not None:
+                capture(f"dep_h_{codebook}", _to_torch(depth_h, device=self.device, dtype=self.dtype))
+                capture(f"ci_sample_{codebook}", _to_torch(ci_sample, device=self.device, dtype=torch.long))
+
+            depth_samples.append(ci_sample)
+            ci_embed = self.bundle.audio_embeddings[ci_sample + codebook * 2050]
+            current = mx.repeat(ci_embed, temporal.shape[0], axis=0)
+
+        if depth_samples:
+            all_depth = mx.concatenate(depth_samples, axis=1)
+            frame = _to_torch(
+                mx.concatenate([_to_mx(c0_sample), all_depth], axis=1),
+                device=self.device,
+                dtype=torch.long,
+            )
+        else:
+            frame = c0_sample.clone()
+
+        if input_pos.shape[1] == 1:
+            self.sink.append(phone_emb, audio_tokens)
+        return frame, pred_shift, cur_spk_rate_cnt

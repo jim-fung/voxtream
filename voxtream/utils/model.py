@@ -28,17 +28,17 @@ def get_llama3_2(
 
 
 MODEL_POOL = {
-    "phone_former": get_llama3_2(
+    "phone_former": lambda: get_llama3_2(
         num_layers=6, num_heads=8, num_kv_heads=2, embed_dim=1024, intermediate_dim=4096
     ),
-    "temp_former": get_llama3_2(
+    "temp_former": lambda: get_llama3_2(
         num_layers=12,
         num_heads=16,
         num_kv_heads=4,
         embed_dim=1024,
         intermediate_dim=4096,
     ),
-    "dep_former_csm": get_llama3_2(
+    "dep_former_csm": lambda: get_llama3_2(
         num_layers=4, num_heads=8, num_kv_heads=2, embed_dim=1024, intermediate_dim=8192
     ),
 }
@@ -104,7 +104,10 @@ def sample_semantic_token(
         spk_rate_probs = spk_rate_probs * spk_rate_shift.unsqueeze(0)
         spk_rate_probs = spk_rate_probs / spk_rate_probs.sum(dim=-1, keepdim=True)
 
-    spk_rate_token = sample_top_p(spk_rate_probs, config.top_p)
+    if getattr(config, "deterministic", False):
+        spk_rate_token = torch.argmax(spk_rate_probs, dim=-1, keepdim=True)
+    else:
+        spk_rate_token = sample_top_p(spk_rate_probs, config.top_p)
     if cur_spk_rate_cnt is not None:
         cur_spk_rate_cnt[spk_rate_token.squeeze()] += 1
 
@@ -114,10 +117,13 @@ def sample_semantic_token(
     semantic_logits = torch.gather(
         joint_logits_2d_cfg, dim=1, index=spk_rate_index
     ).squeeze(1)
-    semantic_probs = torch.nn.functional.softmax(
-        semantic_logits / config.temperature, dim=-1
-    )
-    semantic_token = sample_top_k(semantic_probs, config.topk)
+    if getattr(config, "deterministic", False):
+        semantic_token = torch.argmax(semantic_logits, dim=-1, keepdim=True)
+    else:
+        semantic_probs = torch.nn.functional.softmax(
+            semantic_logits / config.temperature, dim=-1
+        )
+        semantic_token = sample_top_k(semantic_probs, config.topk)
 
     return semantic_token, spk_rate_token.squeeze(1), cur_spk_rate_cnt
 

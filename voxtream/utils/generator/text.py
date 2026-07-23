@@ -221,6 +221,56 @@ def prepare_non_streaming_text(
     return phone_tokens, phone_emb, phone_seq_len
 
 
+TEXT_NOT_READY = object()
+"""Sentinel returned by ``next_nowait()`` when no chunk is buffered.
+
+Text sources whose ``__next__`` may block on I/O (e.g. the WebSocket queue
+iterator) should expose ``next_nowait()`` so the generator can drain only
+chunks that are already available instead of blocking until more text or
+end-of-text arrives.
+"""
+
+
+def _collect_text_chunks(text_gen) -> tuple[list[str], bool]:
+    """Collect one chunk plus any others that are immediately available.
+
+    Returns ``(chunks, exhausted)``. The first chunk is awaited with a
+    blocking ``next()``, matching the historical one-chunk-per-call contract:
+    this function is only invoked when more text is required to continue.
+
+    Subsequent chunks are consumed only when they can be obtained without
+    blocking. Sources that block in ``__next__`` must expose
+    ``next_nowait()`` returning :data:`TEXT_NOT_READY` when empty; pure
+    in-memory generators are drained eagerly so the phone transformer runs
+    once per burst. A raw ``None`` from a plain generator means "no data
+    yet" and stops collection without marking the stream exhausted.
+    """
+    try:
+        first = next(text_gen)
+    except StopIteration:
+        return [], True
+    if first is None:
+        return [], False
+    chunks = [first]
+    nowait = getattr(text_gen, "next_nowait", None)
+    while True:
+        if nowait is not None:
+            try:
+                chunk = nowait()
+            except StopIteration:
+                return chunks, True
+            if chunk is TEXT_NOT_READY:
+                return chunks, False
+        else:
+            try:
+                chunk = next(text_gen)
+            except StopIteration:
+                return chunks, True
+            if chunk is None:
+                return chunks, False
+        chunks.append(chunk)
+
+
 def prepare_streaming_text(
     text_gen: Generator[str, None, None],
     phone_tokens: torch.Tensor,
@@ -229,24 +279,28 @@ def prepare_streaming_text(
     prompt_len: int,
     ctx: GenerationContext,
 ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, bool] | None:
-    """Fetch next text chunk from generator and update phone tokens/embeddings."""
-    try:
-        text_chunk = next(text_gen)
-        if text_chunk is None:
-            return None
-    except StopIteration:
-        empty_text_stream = True
+    """Fetch available text chunks and update phone tokens/embeddings.
 
-    punct_del_indices_chunk: List[int] = []
-    if empty_text_stream:
-        phone_tokens_to_gen = [ctx.config.sil_token, ctx.config.eos_token]
-        punct_ins_indices, punct_del_indices_chunk, punct_tokens = [], [], []
-    else:
+    Waits for at least one chunk, then drains any further chunks that are
+    immediately available (see :func:`_collect_text_chunks`) so the phone
+    transformer runs once per burst instead of once per word.
+    """
+    chunks, exhausted = _collect_text_chunks(text_gen)
+    if exhausted:
+        empty_text_stream = True
+    if not chunks and not empty_text_stream:
+        return None
+
+    all_tokens: list[int] = []
+    all_punct_del_chunk: list[int] = []
+    offset = 0
+
+    for text_chunk in chunks:
         (
-            phone_tokens_to_gen,
-            punct_ins_indices,
-            punct_del_indices_chunk,
-            punct_tokens,
+            chunk_tokens,
+            _chunk_punct_ins,
+            chunk_punct_del,
+            chunk_punct_tok,
         ) = text_to_phone_tokens(
             text_chunk,
             config=ctx.config,
@@ -254,6 +308,18 @@ def prepare_streaming_text(
             phonemizer=ctx.phonemizer,
             full_streaming=True,
         )
+        chunk_final = np.insert(
+            chunk_tokens, _chunk_punct_ins, chunk_punct_tok
+        ).tolist()
+        all_tokens.extend(chunk_final)
+        all_punct_del_chunk.extend(i + offset for i in chunk_punct_del)
+        offset += len(chunk_final)
+
+    if empty_text_stream:
+        all_tokens.extend([ctx.config.sil_token, ctx.config.eos_token])
+
+    phone_tokens_to_gen = all_tokens
+    punct_del_indices_chunk = all_punct_del_chunk
 
     max_len = ctx.config.max_phone_tokens - phone_tokens.shape[1]
     if len(phone_tokens_to_gen) > max_len and not empty_text_stream:
@@ -261,44 +327,42 @@ def prepare_streaming_text(
             f"Input text stream is too long; trimming to fit max_phone_tokens ({ctx.config.max_phone_tokens})."
         )
         phone_tokens_to_gen = phone_tokens_to_gen[:max_len]
-        punct_ins_indices = [idx for idx in punct_ins_indices if idx < max_len]
-        punct_del_indices_chunk = punct_del_indices_chunk[: len(punct_ins_indices)]
-        punct_tokens = punct_tokens[: len(punct_ins_indices)]
+        punct_del_indices_chunk = punct_del_indices_chunk[
+            : sum(1 for i in punct_del_indices_chunk if i < max_len)
+        ]
         phone_tokens_to_gen.extend([ctx.config.sil_token, ctx.config.eos_token])
         empty_text_stream = True
 
-    phone_tokens_to_gen = (
-        torch.from_numpy(
-            np.insert(phone_tokens_to_gen, punct_ins_indices, punct_tokens)
-        )
-        .unsqueeze(0)
-        .to(dtype=torch.int64, device=ctx.device)
+    phone_tokens_to_gen_t = (
+        torch.tensor([phone_tokens_to_gen], device=ctx.device, dtype=torch.int64)
     )
 
     phone_seq_len = phone_tokens.shape[1]
-    punct_del_indices_chunk = torch.tensor(
+    punct_del_indices_chunk_t = torch.tensor(
         [punct_del_indices_chunk], device=ctx.device, dtype=torch.int64
     )
 
     if ctx.config.cfg_gamma is not None:
-        phone_tokens_to_gen = torch.cat(
+        phone_tokens_to_gen_t = torch.cat(
             [
-                phone_tokens_to_gen,
+                phone_tokens_to_gen_t,
                 torch.tensor(
-                    [[ctx.config.unk_token] * phone_tokens_to_gen.shape[1]],
+                    [[ctx.config.unk_token] * phone_tokens_to_gen_t.shape[1]],
                     device=ctx.device,
                     dtype=torch.int64,
                 ),
             ],
             dim=0,
         )
-        punct_del_indices_chunk = punct_del_indices_chunk.repeat(ctx.batch_size, 1)
+        punct_del_indices_chunk_t = punct_del_indices_chunk_t.repeat(
+            ctx.batch_size, 1
+        )
 
-    phone_tokens = torch.cat([phone_tokens, phone_tokens_to_gen], dim=1)
+    phone_tokens = torch.cat([phone_tokens, phone_tokens_to_gen_t], dim=1)
     phone_emb = ctx.extract_phone_embeddings(phone_tokens, prompt_len=prompt_len)
 
     punct_del_indices = torch.cat(
-        [punct_del_indices, punct_del_indices_chunk + phone_seq_len], dim=1
+        [punct_del_indices, punct_del_indices_chunk_t + phone_seq_len], dim=1
     )
 
     phone_seq_len = phone_emb.shape[1]

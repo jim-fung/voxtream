@@ -53,3 +53,4 @@ class SpeechGeneratorConfig:
     min_speech_seg_sec: float
     min_look_ahead_phones: int
     frame_repeat_counter: int
+    deterministic: bool = False

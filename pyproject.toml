@@ -51,10 +51,14 @@ dependencies = [
   "setuptools>=70,<81",
   "silero-vad==6.2.0",
   "jiwer==4.0.0",
-  "openai-whisper==20250625"
+  "openai-whisper==20250625",
+  "pandas>=2.0",
+  "websockets>=12.0",
+  "sounddevice>=0.4"
 ]
 
 [project.optional-dependencies]
+apple = ["mlx>=0.32.0; platform_system == 'Darwin' and platform_machine == 'arm64' and python_version >= '3.10'"]
 dev = ["black", "isort", "flake8", "mypy", "pytest"]
 
 [project.urls]
@@ -66,6 +70,9 @@ Source = "https://github.com/herimor/voxtream"
 voxtream = "voxtream.run:main"
 voxtream-app = "voxtream.app:main"
 voxtream-benchmark = "voxtream.benchmark:main"
+voxtream-baseline = "voxtream.benchmark:baseline"
+voxtream-client = "voxtream.client:main"
+voxtream-mlx-validate = "voxtream.backends.mlx.validate:main"
 voxtream-server = "voxtream.server:main"
 
 [tool.setuptools.packages.find]

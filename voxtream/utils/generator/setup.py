@@ -1,5 +1,6 @@
 import json
 from dataclasses import fields
+from pathlib import Path
 from typing import Dict, Tuple
 
 import torch
@@ -11,24 +12,33 @@ from voxtream.config import SpeechGeneratorConfig
 from voxtream.model import Model, ModelConfig
 
 
-def load_generator_model(
+def load_generator_assets(
     config: SpeechGeneratorConfig,
-    device: str,
-    dtype: torch.dtype,
-    batch_size: int,
-) -> Tuple[Model, Dict]:
+) -> Tuple[Dict, dict, Path]:
+    """Fetch checkpoint-adjacent metadata without instantiating a Torch model."""
     model_config_path = hf_hub_download(
         config.model_repo, config.model_config_name, token=config.hf_token
     )
     phoneme_dict_path = hf_hub_download(
         config.model_repo, config.phoneme_dict_name, token=config.hf_token
     )
-
+    model_weight_path = hf_hub_download(
+        config.model_repo, config.model_name, token=config.hf_token
+    )
     with open(phoneme_dict_path) as f:
         phone_to_token = json.load(f)
-
     with open(model_config_path) as f:
         model_config_params = json.load(f)
+    return phone_to_token, model_config_params, Path(model_weight_path)
+
+
+def load_generator_model(
+    config: SpeechGeneratorConfig,
+    device: str,
+    dtype: torch.dtype,
+    batch_size: int,
+) -> Tuple[Model, Dict]:
+    phone_to_token, model_config_params, model_weight_path = load_generator_assets(config)
 
     field_names = {f.name for f in fields(ModelConfig)}
     model_config_params = {
@@ -37,9 +47,6 @@ def load_generator_model(
     model_config = ModelConfig(**model_config_params)
     model = Model(model_config)
 
-    model_weight_path = hf_hub_download(
-        config.model_repo, config.model_name, token=config.hf_token
-    )
     state_dict = load_file(model_weight_path)
 
     missing, unexpected = model.load_state_dict(state_dict, strict=False)

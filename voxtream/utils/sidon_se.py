@@ -422,6 +422,8 @@ class SidonSE:
     def load_model(self, device: str = None):
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "mps":
+            device = "cpu"
         self.device = torch.device(device)
 
         logger.debug("Building Sidon SE (%s) on device: %s", self.repo_id, self.device)

@@ -33,6 +33,7 @@ class SinkAttention:
         temp_former,
         temp_former_causal_mask: torch.Tensor,
         embed_audio_tokens: Callable[[torch.Tensor], torch.Tensor],
+        global_pos: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._sink_prompt_len is None:
             self._sink_prompt_len = int(input_pos.shape[1])
@@ -44,7 +45,8 @@ class SinkAttention:
 
         local_input_pos = input_pos
         if input_pos.shape[1] == 1:
-            global_pos = int(input_pos.max().item())
+            if global_pos is None:
+                global_pos = int(input_pos.max().item())
             local_pos = global_pos - self._sink_pos_offset
             if local_pos >= self.config.audio_window_size:
                 self._rebuild_temp_former_cache(

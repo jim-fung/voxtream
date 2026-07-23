@@ -1,6 +1,7 @@
 # The code is partially borrowed from https://github.com/SesameAILabs/csm/blob/main/models.py
 
 from dataclasses import dataclass
+from copy import deepcopy
 
 import torch
 import torch.nn as nn
@@ -48,13 +49,13 @@ class Model(nn.Module):
         self._dep_former_init = self._dep_former
 
         self.phone_former, phone_former_dim = prepare_transformer(
-            MODEL_POOL[config.phone_former]
+            self._new_transformer(config.phone_former)
         )
         self.temp_former, temp_former_dim = prepare_transformer(
-            MODEL_POOL[config.temp_former]
+            self._new_transformer(config.temp_former)
         )
         self.dep_former, dep_former_dim = prepare_transformer(
-            MODEL_POOL[config.dep_former]
+            self._new_transformer(config.dep_former)
         )
 
         self.phone_embeddings = nn.Embedding(config.phone_vocab_size, phone_former_dim)
@@ -115,6 +116,22 @@ class Model(nn.Module):
         else:
             self.forward_audio_fn = self.forward_audio
 
+        self._batch_arange_cache: tuple[int, torch.device, torch.Tensor] | None = None
+
+    @staticmethod
+    def _new_transformer(name: str) -> nn.Module:
+        """Build a fresh transformer while tolerating legacy pool overrides."""
+        entry = MODEL_POOL[name]
+        return entry() if callable(entry) else deepcopy(entry)
+
+    def _get_batch_arange(self, bs: int, device: torch.device) -> torch.Tensor:
+        cache = self._batch_arange_cache
+        if cache is not None and cache[0] == bs and cache[1] == device:
+            return cache[2]
+        tensor = torch.arange(bs, device=device)
+        self._batch_arange_cache = (bs, device, tensor)
+        return tensor
+
     def reorder_phone_emb(
         self, phone_emb: torch.Tensor, phoneme_embedding_indices: torch.Tensor
     ) -> torch.Tensor:
@@ -127,7 +144,10 @@ class Model(nn.Module):
             (batch_size, seq_len, dim) generated tokens
         """
         bs, seq_len, num_ph = phoneme_embedding_indices.shape
-        batch_indices = torch.arange(bs).view(bs, 1, 1).expand(bs, seq_len, num_ph)
+        device = phoneme_embedding_indices.device
+        batch_indices = self._get_batch_arange(bs, device).view(bs, 1, 1).expand(
+            bs, seq_len, num_ph
+        )
         phone_emb = phone_emb[batch_indices, phoneme_embedding_indices]
         phone_emb = phone_emb.sum(dim=2)
 
@@ -198,6 +218,8 @@ class Model(nn.Module):
         spk_rate_weight: float,
         cur_spk_rate_cnt: torch.Tensor,
         target_spk_rate_cnt: torch.Tensor,
+        global_pos: int | None = None,
+        capture=None,
     ) -> torch.Tensor:
         """
         Args:
@@ -205,6 +227,7 @@ class Model(nn.Module):
             audio_tokens: (batch_size, num_codebooks, seq_len)
             input_pos: (batch_size, seq_len) positions for each token
             spk_embeddings: (batch_size, 1, spk_emb_dim)
+            global_pos: host-side global position for single-token steps
 
         Returns:
             frame: (batch_size, num_codebooks)
@@ -221,6 +244,7 @@ class Model(nn.Module):
             temp_former=self.temp_former,
             temp_former_causal_mask=self.temp_former_causal_mask,
             embed_audio_tokens=self._embed_audio_tokens,
+            global_pos=global_pos,
         )
 
         audio_emb = self._embed_audio_tokens(audio_tokens)
@@ -251,6 +275,11 @@ class Model(nn.Module):
             num_states=self.config.num_phone_states,
             codebook_size=self.config.audio_vocab_size + self.config.audio_pad_size,
         )
+
+        if capture is not None:
+            capture("c0_logits", c0_logits)
+            capture("c0_sample", c0_sample)
+            capture("pred_shift", pred_shift)
 
         c0_embed = self._embed_audio(0, c0_sample)
         c0_embed = c0_embed.repeat(last_h.shape[0], 1, 1)
@@ -288,6 +317,10 @@ class Model(nn.Module):
                 temperature=config.temperature,
                 cfg_ac_gamma=config.cfg_ac_gamma,
             )
+
+            if capture is not None:
+                capture(f"dep_h_{i}", dep_former_h[:, -1, :])
+                capture(f"ci_sample_{i}", ci_sample)
 
             ci_embed = self._embed_audio(i, ci_sample)
             curr_h = ci_embed.repeat(last_h.shape[0], 1, 1)

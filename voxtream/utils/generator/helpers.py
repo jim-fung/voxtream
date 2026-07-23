@@ -13,7 +13,53 @@ import torch
 DTYPE_MAP = {
     "cpu": torch.float32,
     "cuda": torch.bfloat16,
+    "mps": torch.float16,
 }
+
+SUPPORTED_DEVICES = {"auto", "cpu", "cuda", "mps"}
+
+
+def select_device(requested_device: str | None = None) -> str:
+    """Select the compute device for inference.
+
+    Resolution order:
+      1. Explicit ``requested_device`` argument.
+      2. ``VOXTREAM_DEVICE`` environment variable.
+      3. ``"auto"`` — prefer CUDA, then MPS, then CPU.
+
+    Raises ``ValueError`` if an explicit device is unavailable.
+    """
+    device = requested_device or os.environ.get("VOXTREAM_DEVICE", "auto")
+    if device not in SUPPORTED_DEVICES:
+        raise ValueError(
+            f"Unsupported device {device!r}; expected one of {sorted(SUPPORTED_DEVICES)}"
+        )
+    if device == "auto":
+        if torch.cuda.is_available():
+            return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA device requested but torch.cuda.is_available() is false")
+    if device == "mps" and not torch.backends.mps.is_available():
+        raise ValueError(
+            "MPS device requested but torch.backends.mps.is_available() is false"
+        )
+    return device
+
+
+def empty_device_cache(device: str) -> None:
+    """Release the accelerator caching allocator.
+
+    Safe to call on CPU (no-op). On unified-memory MPS this can reduce
+    retained high-water-mark allocations between long-running sessions.
+    Should not be called in the per-frame hot path.
+    """
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif device == "mps" and torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 def set_seed(seed: int = 42):
@@ -65,7 +111,7 @@ def ensure_nltk_resource(resource: str):
 
 
 def autocast_ctx(device: str, dtype: torch.dtype):
-    if device == "cuda":
+    if device in ("cuda", "mps"):
         return torch.autocast(device_type=device, dtype=dtype)
     return nullcontext()
 

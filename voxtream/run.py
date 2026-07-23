@@ -68,6 +68,33 @@ def main():
         action="store_true",
         help="Enables prompt enhancement",
     )
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cpu", "cuda", "mps"],
+        default=None,
+        help="Torch device for codec, prompt, and sampling work.",
+    )
+    parser.add_argument(
+        "--transformer-backend",
+        choices=["torch", "mlx"],
+        default="torch",
+        help="Transformer implementation; MLX requires --device mps.",
+    )
+    parser.add_argument(
+        "--quantize",
+        type=int,
+        default=0,
+        metavar="GROUP_SIZE",
+        help="Quantize depth-transformer Linear layers (MLX only). "
+        "0=off, 64=recommended group size.",
+    )
+    parser.add_argument(
+        "--quantize-bits",
+        type=int,
+        default=8,
+        choices=[4, 8],
+        help="Quantization bits (MLX only). Default 8.",
+    )
     args = parser.parse_args()
 
     set_seed()
@@ -77,7 +104,14 @@ def main():
     with open(args.spk_rate_config) as f:
         spk_rate_config = json.load(f)
 
-    speech_generator = SpeechGenerator(config, spk_rate_config)
+    speech_generator = SpeechGenerator(
+        config,
+        spk_rate_config,
+        device=args.device,
+        transformer_backend=args.transformer_backend,
+        quantize=args.quantize,
+        quantize_bits=args.quantize_bits,
+    )
 
     if args.text is None:
         speech_generator.logger.error("No text provided.")
@@ -92,8 +126,13 @@ def main():
         enhance_prompt=args.prompt_enhancement,
     )
 
-    audio_frames = [audio_frame for audio_frame, _ in speech_stream]
-    sf.write(args.output, np.concatenate(audio_frames), config.mimi_sr)
+    # Stream frames to disk incrementally instead of accumulating the whole
+    # utterance in memory (bounded at 60 s but pointless to buffer).
+    with sf.SoundFile(
+        args.output, "w", samplerate=config.mimi_sr, channels=1, subtype="PCM_16"
+    ) as out_file:
+        for audio_frame, _ in speech_stream:
+            out_file.write(audio_frame)
     speech_generator.logger.info(f"Audio saved to {args.output}")
 
 

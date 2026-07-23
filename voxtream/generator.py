@@ -1,12 +1,12 @@
 import logging
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Generator, Iterator
 
 import numpy as np
 import torch
 import torch._inductor.config
-from moshi.utils.compile import CUDAGraphed
 from silero_vad import load_silero_vad
 
 torch.set_float32_matmul_precision("medium")
@@ -16,9 +16,10 @@ from voxtream.config import SpeechGeneratorConfig
 from voxtream.utils.generator import (
     DTYPE_MAP,
     configure_cpu_threads,
+    select_device,
 )
 from voxtream.utils.generator.context import FrameState, GenerationContext
-from voxtream.utils.generator.helpers import autocast_ctx
+from voxtream.utils.generator.helpers import autocast_ctx, empty_device_cache
 from voxtream.utils.generator.prompt import prepare_prompt
 from voxtream.utils.generator.runtime import (
     SpeakingRateRuntimeState,
@@ -30,6 +31,7 @@ from voxtream.utils.generator.runtime import (
     update_speaking_rate_params,
 )
 from voxtream.utils.generator.setup import (
+    load_generator_assets,
     load_generator_model,
     load_mimi_model,
     load_speaker_encoder,
@@ -49,29 +51,71 @@ class SpeechGenerator:
         config: SpeechGeneratorConfig,
         spk_rate_config: Dict[str, Dict[str, list | float]] = None,
         compile: bool = False,
+        device: str | None = None,
+        transformer_backend: str = "torch",
+        quantize: int = 0,
+        quantize_bits: int = 8,
     ):
         self.config = config
         self.logger = logging.getLogger("voxtream")
         self.spk_rate_config = spk_rate_config
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = select_device(device)
         dtype = DTYPE_MAP[device]
         batch_size = 1 if config.cfg_gamma is None else 2
+        if transformer_backend not in {"torch", "mlx"}:
+            raise ValueError("transformer_backend must be 'torch' or 'mlx'")
+        if transformer_backend == "mlx" and device != "mps":
+            raise ValueError("the MLX transformer backend requires device='mps'")
+        if transformer_backend == "mlx" and compile:
+            raise ValueError("compile=True is not supported by the MLX backend")
+        if transformer_backend != "mlx" and quantize:
+            raise ValueError("quantize is only supported by the MLX backend")
+        if quantize < 0:
+            raise ValueError("quantize must be 0 or a positive group size")
+        if quantize_bits not in {4, 8}:
+            raise ValueError("quantize_bits must be 4 or 8")
 
-        model, phone_to_token = load_generator_model(
-            config=config,
-            device=device,
-            dtype=dtype,
-            batch_size=batch_size,
-        )
+        self.compile = compile
+        self.quantize = quantize
+        self.quantize_bits = quantize_bits
+
+        if transformer_backend == "mlx":
+            from voxtream.backends.mlx.adapter import MLXModelAdapter
+
+            phone_to_token, model_config_params, model_weight_path = load_generator_assets(config)
+            model = MLXModelAdapter(
+                config,
+                str(model_weight_path),
+                device=device,
+                dtype=dtype,
+                quantize=quantize,
+                quantize_bits=quantize_bits,
+                model_config_params=model_config_params,
+            )
+        else:
+            model, phone_to_token = load_generator_model(
+                config=config,
+                device=device,
+                dtype=dtype,
+                batch_size=batch_size,
+            )
 
         self.model = model
-        self.mimi = load_mimi_model(
-            config=config,
-            device=device,
-            dtype=dtype,
-            num_codebooks=config.num_codebooks,
-        )
+        self.transformer_backend = transformer_backend
+        if transformer_backend == "mlx":
+            from voxtream.backends.mlx.mimi import MLXMimiAdapter
+            from huggingface_hub import hf_hub_download
+            import mlx.core as mx
+            mimi_path = hf_hub_download(config.mimi_repo, config.mimi_name)
+            self.mimi = MLXMimiAdapter(mimi_path, num_codebooks=config.num_codebooks, dtype=mx.float16)
+        else:
+            self.mimi = load_mimi_model(
+                config=config,
+                device=device,
+                dtype=dtype,
+                num_codebooks=config.num_codebooks,
+            )
         mimi_prompt = load_mimi_model(
             config=config,
             device=device,
@@ -107,7 +151,9 @@ class SpeechGenerator:
         )
         self._autocast_ctx = autocast_ctx(device=device, dtype=dtype)
 
-        if self.ctx.device == "cuda":
+        if transformer_backend == "mlx":
+            pass
+        elif self.ctx.device == "cuda":
             if compile:
                 self.model._temp_former = torch.compile(
                     model=self.model._temp_former, dynamic=False, mode="max-autotune"
@@ -119,10 +165,20 @@ class SpeechGenerator:
                     model=self.model._dep_former, dynamic=False, mode="max-autotune"
                 )
             else:
+                from moshi.utils.compile import CUDAGraphed
+
                 patch_kv_cache_for_cuda_graph()
                 self.model._temp_former = CUDAGraphed(self.model._temp_former)
                 self.model._dep_former_init = CUDAGraphed(self.model._dep_former)
                 self.model._dep_former = CUDAGraphed(self.model._dep_former)
+        elif self.ctx.device == "mps":
+            if compile:
+                self.model._temp_former = torch.compile(
+                    model=self.model._temp_former, dynamic=False, mode="default"
+                )
+                self.model._dep_former = torch.compile(
+                    model=self.model._dep_former, dynamic=True, mode="default"
+                )
         else:
             configure_cpu_threads()
 
@@ -141,7 +197,6 @@ class SpeechGenerator:
         else:
             self.mimi.reset_streaming()
 
-    @torch.inference_mode()
     def generate_stream(
         self,
         prompt_audio_path: Path,
@@ -151,6 +206,48 @@ class SpeechGenerator:
         apply_vad: bool = None,
         return_progress: bool = False,
         min_streaming_rtf: float = None,
+        profiler=None,
+        capture=None,
+    ) -> Generator[
+        tuple[np.ndarray, float] | tuple[np.ndarray, float, Dict], None, None
+    ]:
+        """Stream audio frames; guarantees profiler/Mimi cleanup on early exit."""
+        if profiler is not None:
+            profiler.mark_request_start()
+        try:
+            yield from self._generate_stream_impl(
+                prompt_audio_path=prompt_audio_path,
+                text=text,
+                speaking_rate=speaking_rate,
+                enhance_prompt=enhance_prompt,
+                apply_vad=apply_vad,
+                return_progress=return_progress,
+                min_streaming_rtf=min_streaming_rtf,
+                profiler=profiler,
+                capture=capture,
+            )
+        finally:
+            if profiler is not None:
+                # No-op when the last frame was already ended before yield;
+                # closes the in-flight frame on exceptions or early close.
+                profiler.end_frame()
+                profiler.mark_request_end()
+            if self.config.reset_streaming_state and self._mimi_streaming_started:
+                self._mimi_stream_ctx.__exit__(None, None, None)
+                self._mimi_streaming_started = False
+
+    @torch.inference_mode()
+    def _generate_stream_impl(
+        self,
+        prompt_audio_path: Path,
+        text: str | Generator[str, None, None],
+        speaking_rate: Iterator[float] = None,
+        enhance_prompt: bool = None,
+        apply_vad: bool = None,
+        return_progress: bool = False,
+        min_streaming_rtf: float = None,
+        profiler=None,
+        capture=None,
     ) -> Generator[
         tuple[np.ndarray, float] | tuple[np.ndarray, float, Dict], None, None
     ]:
@@ -160,32 +257,44 @@ class SpeechGenerator:
         )
         apply_vad = self.config.apply_vad if apply_vad is None else apply_vad
 
-        (
-            mimi_codes,
-            spk_embedding,
-            prompt_phone_tokens,
-            prompt_phone_tokens_to_embed,
-            punct_del_indices,
-        ) = prepare_prompt(
-            prompt_audio_path=prompt_audio_path,
-            **self.ctx.prompt_kwargs(
-                enhance_prompt=enhance_prompt, apply_vad=apply_vad
-            ),
+        # Profiler helpers (zero-overhead when profiler is None)
+        _noop = nullcontext()
+        _stage = profiler.stage if profiler is not None else (lambda _n: _noop)
+        _req_stage = (
+            profiler.request_stage if profiler is not None else (lambda _n: _noop)
         )
+
+        with _req_stage("prompt_prep"):
+            (
+                mimi_codes,
+                spk_embedding,
+                prompt_phone_tokens,
+                prompt_phone_tokens_to_embed,
+                punct_del_indices,
+            ) = prepare_prompt(
+                prompt_audio_path=prompt_audio_path,
+                **self.ctx.prompt_kwargs(
+                    enhance_prompt=enhance_prompt, apply_vad=apply_vad
+                ),
+            )
 
         phone_emb_indices = prompt_phone_tokens_to_embed
 
         self.model.reset_caches()
-        spk_embedding = self.model.spk_emb_proj(spk_embedding)
+        if self.transformer_backend == "mlx":
+            spk_embedding = self.model.project_speaker(spk_embedding)
+        else:
+            spk_embedding = self.model.spk_emb_proj(spk_embedding)
 
         if isinstance(text, str):
-            phone_tokens, phone_emb, phone_seq_len = prepare_non_streaming_text(
-                text,
-                prompt_phone_tokens,
-                punct_del_indices,
-                prompt_phone_tokens.shape[1],
-                self.ctx,
-            )
+            with _req_stage("text_prep"):
+                phone_tokens, phone_emb, phone_seq_len = prepare_non_streaming_text(
+                    text,
+                    prompt_phone_tokens,
+                    punct_del_indices,
+                    prompt_phone_tokens.shape[1],
+                    self.ctx,
+                )
             empty_text_stream = True
         else:
             phone_emb, phone_seq_len = None, 0
@@ -198,6 +307,7 @@ class SpeechGenerator:
             .unsqueeze(0)
             .to(self.ctx.device, dtype=torch.int64)
         )
+        curr_pos_value = int(curr_pos[0, -1].item())
 
         eos_idx = max_seq_len
         sem_code: torch.Tensor = None
@@ -228,39 +338,47 @@ class SpeechGenerator:
         audio_frame_sec = self.config.mimi_frame_ms / 1000.0
 
         for idx in range(max_seq_len):
+            if profiler is not None:
+                profiler.begin_frame(idx)
+            if capture is not None:
+                capture.set_frame_index(idx)
             if not empty_text_stream:
-                is_enough_text = False
-                while not is_enough_text and not empty_text_stream:
-                    result = prepare_streaming_text(
-                        text_gen=text,
-                        phone_tokens=phone_tokens,
-                        punct_del_indices=punct_del_indices,
-                        empty_text_stream=empty_text_stream,
-                        prompt_len=prompt_phone_tokens.shape[1],
-                        ctx=self.ctx,
-                    )
-                    if result is not None:
-                        (
-                            phone_tokens,
-                            phone_emb,
-                            phone_seq_len,
-                            punct_del_indices,
-                            empty_text_stream,
-                        ) = result
+                with _stage("streaming_text"):
+                    is_enough_text = False
+                    while not is_enough_text and not empty_text_stream:
+                        result = prepare_streaming_text(
+                            text_gen=text,
+                            phone_tokens=phone_tokens,
+                            punct_del_indices=punct_del_indices,
+                            empty_text_stream=empty_text_stream,
+                            prompt_len=prompt_phone_tokens.shape[1],
+                            ctx=self.ctx,
+                        )
+                        if result is not None:
+                            (
+                                phone_tokens,
+                                phone_emb,
+                                phone_seq_len,
+                                punct_del_indices,
+                                empty_text_stream,
+                            ) = result
 
-                    if (
-                        not empty_text_stream
-                        and phone_seq_len - frame_state.phone_emb_max_idx
-                        < self.config.min_look_ahead_phones
-                    ):
-                        time.sleep(0.01)
-                    else:
-                        is_enough_text = True
+                        if (
+                            not empty_text_stream
+                            and phone_seq_len - frame_state.phone_emb_max_idx
+                            < self.config.min_look_ahead_phones
+                        ):
+                            time.sleep(0.01)
+                        else:
+                            is_enough_text = True
 
             assert (
                 frame_state.phone_emb_max_idx < phone_emb.shape[1]
             ), "Phone embedding index out of range!"
-            phone_emb_chunk = self.model.reorder_phone_emb(phone_emb, phone_emb_indices)
+            with _stage("phone_reorder"):
+                phone_emb_chunk = self.model.reorder_phone_emb(
+                    phone_emb, phone_emb_indices
+                )
             spk_rate_state = update_speaking_rate_params(
                 speaking_rate=speaking_rate,
                 speaking_rate_config=self.spk_rate_config,
@@ -270,7 +388,7 @@ class SpeechGenerator:
                 logger=self.logger,
             )
 
-            with self._autocast_ctx:
+            with _stage("generate_frame"), self._autocast_ctx:
                 (
                     frame,
                     pred_shift,
@@ -285,20 +403,25 @@ class SpeechGenerator:
                     spk_rate_weight=spk_rate_state.spk_rate_weight,
                     cur_spk_rate_cnt=spk_rate_state.cur_spk_rate_cnt,
                     target_spk_rate_cnt=spk_rate_state.target_spk_rate_cnt,
+                    global_pos=curr_pos_value,
+                    capture=capture,
                 )
+
+            pred_shift_int = int(pred_shift.item())
 
             spk_rate_state = update_speaking_rate_history(
                 spk_rate_state,
-                pred_shift,
+                pred_shift_int,
             )
 
             if idx >= self.config.audio_delay_frames:
-                audio_frame, sem_code = decode_audio_frame(
-                    mimi=self.mimi,
-                    frame=frame,
-                    sem_code=sem_code,
-                    mimi_vocab_size=self.config.mimi_vocab_size,
-                )
+                with _stage("mimi_decode"):
+                    audio_frame, sem_code = decode_audio_frame(
+                        mimi=self.mimi,
+                        frame=frame,
+                        sem_code=sem_code,
+                        mimi_vocab_size=self.config.mimi_vocab_size,
+                    )
                 gen_time = time.perf_counter() - start_time
                 generated_audio_frames += 1
 
@@ -317,17 +440,23 @@ class SpeechGenerator:
 
             eos_reached = frame_state.eos_idx <= idx
             if not eos_reached:
-                mimi_codes, frame_state = update_indices_and_tokens(
-                    pred_shift=pred_shift,
-                    frame=frame,
-                    idx=idx,
-                    phone_seq_len=phone_seq_len,
-                    frame_state=frame_state,
-                    ctx=self.ctx,
-                )
+                with _stage("index_update"):
+                    mimi_codes, frame_state = update_indices_and_tokens(
+                        pred_shift_int=pred_shift_int,
+                        frame=frame,
+                        idx=idx,
+                        phone_seq_len=phone_seq_len,
+                        frame_state=frame_state,
+                        ctx=self.ctx,
+                    )
                 phone_emb_indices = frame_state.phone_emb_indices
 
             if idx >= self.config.audio_delay_frames:
+                if profiler is not None:
+                    profiler.mark_first_frame()
+                    # End inference timing before suspension at yield so slow
+                    # consumers are not charged to generator frame latency.
+                    profiler.end_frame()
                 if return_progress:
                     yield audio_frame, gen_time, progress_metadata(
                         generated_audio_frames=generated_audio_frames,
@@ -344,7 +473,6 @@ class SpeechGenerator:
                 break
 
             curr_pos = curr_pos[:, -1:] + 1
-
-        if self.config.reset_streaming_state:
-            self._mimi_stream_ctx.__exit__(None, None, None)
-            self._mimi_streaming_started = False
+            curr_pos_value += 1
+            if profiler is not None and idx < self.config.audio_delay_frames:
+                profiler.end_frame()
