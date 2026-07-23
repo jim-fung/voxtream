@@ -9,3 +9,4 @@ dist/
 gradio_cached_examples/
 wavlm-large/
 .codex
+.DS_Store

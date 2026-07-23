@@ -32,6 +32,8 @@ classifiers = [
 
 # install_requires (from requirements.txt)
 dependencies = [
+  "numpy>=1.24",
+  "safetensors>=0.4",
   "torch>=2.4,<2.9",
   "torchaudio>=2.4,<2.9",
   "torchtune==0.4.0",
@@ -71,6 +73,7 @@ voxtream = "voxtream.run:main"
 voxtream-app = "voxtream.app:main"
 voxtream-benchmark = "voxtream.benchmark:main"
 voxtream-baseline = "voxtream.benchmark:baseline"
+voxtream-orion-export = "voxtream.backends.orion.export:main"
 voxtream-client = "voxtream.client:main"
 voxtream-mlx-validate = "voxtream.backends.mlx.validate:main"
 voxtream-server = "voxtream.server:main"

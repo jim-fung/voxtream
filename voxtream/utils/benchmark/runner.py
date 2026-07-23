@@ -13,14 +13,18 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from voxtream.utils.benchmark.environment import detect_environment
+from voxtream.utils.benchmark.evidence import get_thermal_protocol
 from voxtream.utils.benchmark.profiler import FrameProfiler
 from voxtream.utils.benchmark.schema import (
     SCHEMA_VERSION,
+    V1_SCHEMA_VERSION,
     BackendConfig,
     BenchmarkResult,
     CaseMetrics,
     PlacementConfig,
+    Provenance,
     StageBreakdown,
+    ThermalSample,
 )
 from voxtream.utils.benchmark.stats import distribution_stats_ms, distribution_stats_ns
 
@@ -204,6 +208,12 @@ def run_benchmark(
     transformer_backend: str = "torch",
     quantize: int = 0,
     quantize_bits: int = 8,
+    provenance: Provenance | None = None,
+    run_id: str | None = None,
+    tier: str | None = None,
+    thermal_protocol: str | None = None,
+    baseline_reference: str | None = None,
+    raw_artifacts: dict[str, dict[str, str]] | None = None,
 ) -> BenchmarkResult:
     """Run a full benchmark sweep over ``meta_rows``.
 
@@ -237,6 +247,10 @@ def run_benchmark(
     from voxtream.utils.generator import select_device, text_generator
 
     resolved_device = select_device(device)
+    if thermal_protocol is not None:
+        protocol = get_thermal_protocol(thermal_protocol)
+        if protocol.pre_cooldown_sec:
+            time.sleep(protocol.pre_cooldown_sec)
     generator = SpeechGenerator(
         config,
         spk_rate_config,
@@ -250,6 +264,7 @@ def run_benchmark(
     backend = _build_backend_config(generator, compile=compile)
     placement = _build_placement_config(generator)
     environment = detect_environment()
+    thermal_start = time.perf_counter_ns()
 
     cases: list[CaseMetrics] = []
     frame_samples_ms: list[float] = []
@@ -296,7 +311,8 @@ def run_benchmark(
         }
 
     return BenchmarkResult(
-        schema_version=SCHEMA_VERSION,
+        # A caller that has not frozen inputs must not emit a qualifying v2 result.
+        schema_version=SCHEMA_VERSION if provenance is not None else V1_SCHEMA_VERSION,
         timestamp=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         environment=environment,
         backend=backend,
@@ -304,4 +320,17 @@ def run_benchmark(
         compile=compile,
         cases=cases,
         aggregate=aggregate,
+        provenance=provenance,
+        run_id=run_id,
+        tier=tier,
+        thermal_protocol=thermal_protocol,
+        thermal_samples=[
+            ThermalSample(timestamp_ms=0.0, thermal_state=environment.thermal_state),
+            ThermalSample(
+                timestamp_ms=(time.perf_counter_ns() - thermal_start) / 1e6,
+                thermal_state=detect_environment().thermal_state,
+            ),
+        ] if thermal_protocol is not None else [],
+        baseline_reference=baseline_reference,
+        raw_artifacts=raw_artifacts or {},
     )

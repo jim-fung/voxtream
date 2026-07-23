@@ -1,0 +1,656 @@
+"""Evidence provenance: baseline manifest freezing, run isolation,
+thermal protocol, and result-provenance validation.
+
+Implements VXANE-A001 through A008 (minus A004 schema which lives in
+:mod:`voxtream.utils.benchmark.schema`).
+
+* ``freeze_voxtream_baseline`` (A001) – record VoXtream revision,
+  model/config/corpus hashes, MLX baseline artifact, and environment.
+* ``freeze_orion_revision`` (A002) – record Orion revision, dirty state,
+  compiler flags, and build command.
+* :class:`RunLayout` (A005) – create isolated run directories.
+* :class:`ThermalProtocol` / :data:`THERMAL_PROTOCOLS` (A007) – define
+  cool-start and warm-start protocols.
+* :func:`validate_result_provenance` (A008) – reject results missing
+  required provenance fields.
+
+All functions avoid importing torch so they run in any CI environment.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from voxtream.utils.benchmark.schema import (
+    ArtifactIdentity,
+    COMPATIBLE_VERSIONS,
+    SCHEMA_VERSION,
+    CompileStats,
+    Provenance,
+    RevisionIdentity,
+)
+from voxtream.utils.provenance import git_is_dirty, git_revision, sha256_file
+
+
+# ---------------------------------------------------------------------------
+# A001 / A002: Baseline manifest freezing
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BaselineManifest:
+    """Machine-readable freeze of all identity inputs for a benchmark run."""
+
+    frozen_at: str
+    voxtream_revision: str | None
+    voxtream_dirty: bool | None
+    orion_revision: str | None
+    orion_dirty: bool | None
+    orion_compiler_flags: str | None
+    orion_build_command: str | None
+    artifacts: ArtifactIdentity = field(default_factory=ArtifactIdentity)
+    baseline_json_path: str | None = None
+    corpus_path: str | None = None
+    environment: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _to_serializable(asdict(self))
+
+    def to_json(self, *, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False)
+
+
+def _optional_hash(path: str | Path | None) -> str | None:
+    if path is None:
+        return None
+    resolved = Path(path)
+    if not resolved.is_file():
+        raise FileNotFoundError(resolved)
+    return sha256_file(resolved)
+
+
+def freeze_voxtream_baseline(
+    *,
+    repo_root: str | Path,
+    model_checkpoint: str | Path | None = None,
+    model_config: str | Path | None = None,
+    generator_config: str | Path | None = None,
+    corpus_path: str | Path | None = None,
+    baseline_json_path: str | Path | None = None,
+    input_artifacts: dict[str, str | Path] | None = None,
+    environment: dict[str, Any] | None = None,
+) -> BaselineManifest:
+    """Freeze VoXtream identity for reproducible benchmark runs (A001)."""
+    repo_root = Path(repo_root)
+    resolved_inputs = {}
+    for name, path in (input_artifacts or {}).items():
+        resolved = Path(path).resolve()
+        resolved_inputs[name] = {
+            "path": str(resolved),
+            "sha256": _optional_hash(resolved),
+        }
+    return BaselineManifest(
+        frozen_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        voxtream_revision=git_revision(repo_root),
+        voxtream_dirty=git_is_dirty(repo_root),
+        orion_revision=None,
+        orion_dirty=None,
+        orion_compiler_flags=None,
+        orion_build_command=None,
+        artifacts=ArtifactIdentity(
+            model_checkpoint_sha256=_optional_hash(model_checkpoint),
+            model_config_sha256=_optional_hash(model_config),
+            generator_config_sha256=_optional_hash(generator_config),
+            corpus_sha256=_optional_hash(corpus_path),
+            baseline_json_sha256=_optional_hash(baseline_json_path),
+            input_artifacts=resolved_inputs,
+        ),
+        baseline_json_path=str(baseline_json_path) if baseline_json_path else None,
+        corpus_path=str(corpus_path) if corpus_path else None,
+        environment=environment,
+    )
+
+
+def freeze_orion_revision(
+    *,
+    orion_root: str | Path,
+    compiler_flags: str | None = None,
+    build_command: str | None = None,
+    manifest: BaselineManifest | None = None,
+) -> BaselineManifest:
+    """Freeze Orion source identity for qualification (A002).
+
+    Fails qualification (returns ``orion_revision=None``) when the
+    revision cannot be determined, per the PRD acceptance criterion.
+    """
+    rev = git_revision(orion_root)
+    dirty = git_is_dirty(orion_root)
+    if manifest is None:
+        manifest = BaselineManifest(
+            frozen_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            voxtream_revision=None,
+            voxtream_dirty=None,
+            orion_revision=rev,
+            orion_dirty=dirty,
+            orion_compiler_flags=compiler_flags,
+            orion_build_command=build_command,
+        )
+    else:
+        manifest.orion_revision = rev
+        manifest.orion_dirty = dirty
+        manifest.orion_compiler_flags = compiler_flags
+        manifest.orion_build_command = build_command
+    return manifest
+
+
+def freeze_full_baseline(
+    *,
+    voxtream_root: str | Path,
+    orion_root: str | Path,
+    orion_compiler_flags: str | None = None,
+    orion_build_command: str | None = None,
+    model_checkpoint: str | Path | None = None,
+    model_config: str | Path | None = None,
+    generator_config: str | Path | None = None,
+    corpus_path: str | Path | None = None,
+    baseline_json_path: str | Path | None = None,
+    input_artifacts: dict[str, str | Path] | None = None,
+    environment: dict[str, Any] | None = None,
+) -> BaselineManifest:
+    """Freeze both VoXtream and Orion identity in one call (A001 + A002)."""
+    manifest = freeze_voxtream_baseline(
+        repo_root=voxtream_root,
+        model_checkpoint=model_checkpoint,
+        model_config=model_config,
+        generator_config=generator_config,
+        corpus_path=corpus_path,
+        baseline_json_path=baseline_json_path,
+        input_artifacts=input_artifacts,
+        environment=environment,
+    )
+    return freeze_orion_revision(
+        orion_root=orion_root,
+        compiler_flags=orion_compiler_flags,
+        build_command=orion_build_command,
+        manifest=manifest,
+    )
+
+
+# ---------------------------------------------------------------------------
+# A005: Run directory layout
+# ---------------------------------------------------------------------------
+
+RUN_SUBDIRS = (
+    "manifests",
+    "weights",
+    "mil",
+    "plans",
+    "tensors",
+    "logs",
+    "benchmarks",
+    "plots",
+)
+
+
+@dataclass
+class RunLayout:
+    """Isolated directory layout for one benchmark/experiment run.
+
+    Ensures that artifacts from two runs cannot overwrite each other.
+    Each run gets a unique timestamped directory under ``base_dir``.
+    """
+
+    root: Path
+    run_id: str
+
+    def __init__(self, base_dir: str | Path, run_id: str | None = None) -> None:
+        if run_id is None:
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+            run_id = f"run-{timestamp}-{uuid.uuid4().hex[:8]}"
+        if not isinstance(run_id, str) or Path(run_id).name != run_id or run_id in {"", ".", ".."}:
+            raise ValueError(f"Invalid run ID: {run_id!r}")
+        self.run_id = run_id
+        self.root = Path(base_dir).resolve() / run_id
+
+    @property
+    def manifests_dir(self) -> Path:
+        return self.root / "manifests"
+
+    @property
+    def weights_dir(self) -> Path:
+        return self.root / "weights"
+
+    @property
+    def mil_dir(self) -> Path:
+        return self.root / "mil"
+
+    @property
+    def plans_dir(self) -> Path:
+        return self.root / "plans"
+
+    @property
+    def tensors_dir(self) -> Path:
+        return self.root / "tensors"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def benchmarks_dir(self) -> Path:
+        return self.root / "benchmarks"
+
+    @property
+    def plots_dir(self) -> Path:
+        return self.root / "plots"
+
+    def create(self) -> Path:
+        """Create the full directory tree.  Fails if it already exists."""
+        if self.root.exists():
+            raise FileExistsError(
+                f"Run directory already exists: {self.root}"
+            )
+        for sub in RUN_SUBDIRS:
+            (self.root / sub).mkdir(parents=True, exist_ok=False)
+        return self.root
+
+    def subdir(self, name: str) -> Path:
+        if name not in RUN_SUBDIRS:
+            raise ValueError(f"Unknown run subdirectory: {name!r}")
+        return self.root / name
+
+    def artifact_path(self, subdir: str, filename: str) -> Path:
+        parent = self.subdir(subdir)
+        target = parent / filename
+        if Path(filename).is_absolute() or target.parent != parent:
+            raise ValueError(f"Filename escapes {subdir}: {filename}")
+        if parent.is_symlink() or (target.exists() and target.is_symlink()):
+            raise ValueError(f"Artifact path uses a symlink: {target}")
+        return target
+
+    def manifest_path(self, filename: str = "baseline-manifest.json") -> Path:
+        return self.artifact_path("manifests", filename)
+
+    def benchmark_path(self, filename: str = "result.json") -> Path:
+        return self.artifact_path("benchmarks", filename)
+
+
+# ---------------------------------------------------------------------------
+# A007: Thermal protocol
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ThermalProtocol:
+    """Definition of measurement conditions for thermal reproducibility."""
+
+    name: str
+    description: str
+    pre_cooldown_sec: int
+    warmup_frames: int
+    power_mode: str
+    display_on: bool
+    background_processes: str
+    sampling_interval_ms: int
+    fan_control: str
+
+
+THERMAL_PROTOCOLS: dict[str, ThermalProtocol] = {
+    "cool-start": ThermalProtocol(
+        name="cool-start",
+        description=(
+            "System at idle for at least pre_cooldown_sec before the "
+            "first measurement.  No prior heavy workload in the same "
+            "process.  Thermal state nominal at start."
+        ),
+        pre_cooldown_sec=120,
+        warmup_frames=0,
+        power_mode="normal",
+        display_on=True,
+        background_processes="none",
+        sampling_interval_ms=500,
+        fan_control="auto",
+    ),
+    "warm-steady": ThermalProtocol(
+        name="warm-steady",
+        description=(
+            "System warmed by warmup_frames of representative workload "
+            "before timed measurements.  Used for steady-state latency."
+        ),
+        pre_cooldown_sec=0,
+        warmup_frames=30,
+        power_mode="normal",
+        display_on=True,
+        background_processes="none",
+        sampling_interval_ms=500,
+        fan_control="auto",
+    ),
+    "endurance": ThermalProtocol(
+        name="endurance",
+        description=(
+            "Continuous generation for 60+ seconds.  Thermal state "
+            "sampled throughout.  Used for thermal throttle detection."
+        ),
+        pre_cooldown_sec=60,
+        warmup_frames=30,
+        power_mode="normal",
+        display_on=True,
+        background_processes="none",
+        sampling_interval_ms=1000,
+        fan_control="auto",
+    ),
+}
+
+DEFAULT_THERMAL_PROTOCOL = "warm-steady"
+
+
+def get_thermal_protocol(name: str | None = None) -> ThermalProtocol:
+    if name is None:
+        name = DEFAULT_THERMAL_PROTOCOL
+    if name not in THERMAL_PROTOCOLS:
+        raise KeyError(
+            f"Unknown thermal protocol: {name!r}. "
+            f"Available: {sorted(THERMAL_PROTOCOLS)}"
+        )
+    return THERMAL_PROTOCOLS[name]
+
+
+# ---------------------------------------------------------------------------
+# A008: Result provenance validator
+# ---------------------------------------------------------------------------
+
+REQUIRED_ENVIRONMENT_FIELDS = (
+    "python_version",
+    "platform",
+    "machine",
+    "macos_version",
+    "chip",
+    "cpu_count",
+    "memory_gb",
+)
+
+REQUIRED_V2_ENVIRONMENT_FIELDS = (
+    "macos_build",
+    "kernel_version",
+)
+
+REQUIRED_BACKEND_FIELDS = (
+    "device",
+    "dtype",
+    "batch_size",
+    "transformer_backend",
+    "codec_backend",
+)
+
+REQUIRED_V2_ARTIFACT_HASHES = (
+    "model_checkpoint_sha256",
+    "model_config_sha256",
+    "generator_config_sha256",
+    "corpus_sha256",
+)
+
+
+def _is_sha256(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value.lower())
+    )
+
+
+def _is_git_revision(value: Any) -> bool:
+    # Git accepts abbreviated object names; require an unambiguous-looking
+    # hexadecimal prefix rather than accepting arbitrary provenance text.
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{7,64}", value) is not None
+
+
+class ProvenanceError(Exception):
+    """Raised when a benchmark result fails provenance validation."""
+
+
+def _require(data: dict, path: str) -> Any:
+    current: Any = data
+    for part in path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            raise ProvenanceError(f"Missing required field: {path!r}")
+        current = current[part]
+    return current
+
+
+def _check_not_none(data: dict, path: str) -> None:
+    current: Any = data
+    for part in path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            raise ProvenanceError(f"Missing required field: {path!r}")
+        current = current[part]
+    if current is None:
+        raise ProvenanceError(f"Required field is null: {path!r}")
+
+
+def validate_result_provenance(
+    result: dict[str, Any] | str | Path,
+    *,
+    require_orion: bool = False,
+    require_v2_environment: bool = False,
+) -> list[str]:
+    """Validate that a benchmark result has complete provenance (A008).
+
+    Returns a list of warning strings for missing optional fields.
+    Raises :class:`ProvenanceError` if mandatory provenance is absent.
+
+    Parameters
+    ----------
+    result
+        Parsed result dict, or a path to a JSON file.
+    require_orion
+        When ``True``, enforce Orion-specific fields (revision, build
+        flags, graph/plan hashes, compile stats, fallback events).
+    require_v2_environment
+        When ``True``, enforce expanded environment fields (macOS build,
+        kernel version).
+    """
+    result_path: Path | None = None
+    if isinstance(result, (str, Path)):
+        result_path = Path(result).resolve()
+        with result_path.open() as f:
+            result = json.load(f)
+    if not isinstance(result, dict):
+        raise ProvenanceError("Result is not a JSON object")
+
+    warnings: list[str] = []
+
+    schema_version = _require(result, "schema_version")
+    if schema_version not in COMPATIBLE_VERSIONS:
+        raise ProvenanceError(f"Unsupported schema version: {schema_version!r}")
+    _require(result, "timestamp")
+    cases = _require(result, "cases")
+    if not isinstance(cases, list):
+        raise ProvenanceError("cases must be a list")
+
+    env = _require(result, "environment")
+    for field_name in REQUIRED_ENVIRONMENT_FIELDS:
+        _check_not_none(env, field_name)
+
+    backend = _require(result, "backend")
+    for field_name in REQUIRED_BACKEND_FIELDS:
+        _check_not_none(backend, field_name)
+
+    _require(result, "placement")
+
+    is_v2 = schema_version == SCHEMA_VERSION
+    backend_name = backend.get("transformer_backend")
+    if is_v2:
+        require_v2_environment = True
+    if require_v2_environment:
+        for field_name in REQUIRED_V2_ENVIRONMENT_FIELDS:
+            _check_not_none(env, field_name)
+        if env.get("platform") == "Darwin":
+            for field_name in ("power_mode", "thermal_state", "private_frameworks"):
+                _check_not_none(env, field_name)
+            if not isinstance(env.get("private_frameworks"), list):
+                raise ProvenanceError("environment.private_frameworks must be a list")
+        if backend_name == "mlx":
+            _check_not_none(env, "mlx_version")
+    if backend_name == "orion":
+        require_orion = True
+    # --- Provenance (mandatory for v2 results) ---
+    if "provenance" not in result or result.get("provenance") is None:
+        if is_v2 or require_orion:
+            raise ProvenanceError("Missing provenance (required for v2 and Orion results)")
+        warnings.append("provenance is absent (legacy result)")
+    else:
+        prov = result["provenance"]
+        if not isinstance(prov, dict):
+            raise ProvenanceError("provenance must be an object")
+        rev = prov.get("revisions", {})
+        if not isinstance(rev, dict):
+            raise ProvenanceError("provenance.revisions must be an object")
+        if not _is_git_revision(rev.get("voxtream_revision")):
+            if is_v2 or require_orion:
+                raise ProvenanceError(
+                    "provenance.revisions.voxtream_revision is required"
+                )
+            warnings.append("voxtream_revision is null")
+        if is_v2:
+            if not isinstance(rev.get("voxtream_dirty"), bool):
+                raise ProvenanceError("provenance.revisions.voxtream_dirty must be a boolean")
+            artifacts = prov.get("artifacts")
+            if not isinstance(artifacts, dict):
+                raise ProvenanceError("provenance.artifacts must be an object")
+            for field_name in REQUIRED_V2_ARTIFACT_HASHES:
+                if not _is_sha256(artifacts.get(field_name)):
+                    raise ProvenanceError(
+                        f"provenance.artifacts.{field_name} must be a SHA-256"
+                    )
+            input_artifacts = artifacts.get("input_artifacts")
+            if not isinstance(input_artifacts, dict) or not input_artifacts:
+                raise ProvenanceError("provenance.artifacts.input_artifacts is required for v2")
+            for name, record in input_artifacts.items():
+                if not isinstance(name, str) or not name or not isinstance(record, dict):
+                    raise ProvenanceError("input_artifacts must contain named artifact records")
+                path = record.get("path")
+                digest = record.get("sha256")
+                if not isinstance(path, str) or not _is_sha256(digest):
+                    raise ProvenanceError("input artifacts require a path and SHA-256")
+                source_path = Path(path)
+                if not source_path.is_file() or sha256_file(source_path) != digest:
+                    raise ProvenanceError(f"input artifact is unavailable or changed: {name}")
+
+    if require_orion:
+        prov = _require(result, "provenance")
+        rev = prov.get("revisions", {})
+        for field_name in ("orion_revision", "orion_compiler_flags", "orion_build_command"):
+            value = _require(rev, field_name)
+            if field_name == "orion_revision" and not _is_git_revision(value):
+                raise ProvenanceError(f"Required field is invalid: {field_name!r}")
+            if field_name != "orion_revision" and (not isinstance(value, str) or not value):
+                raise ProvenanceError(f"Required field is invalid: {field_name!r}")
+        if not isinstance(rev.get("orion_dirty"), bool):
+            raise ProvenanceError("provenance.revisions.orion_dirty must be a boolean")
+
+        artifacts = prov.get("artifacts", {})
+        if not isinstance(artifacts, dict):
+            raise ProvenanceError("provenance.artifacts must be an object")
+        for field_name in ("graph_hash", "plan_hash"):
+            value = _require(artifacts, field_name)
+            if not _is_sha256(value):
+                raise ProvenanceError(f"Required field is not a SHA-256: {field_name!r}")
+
+        if "compile_stats" not in result or result.get("compile_stats") is None:
+            raise ProvenanceError("compile_stats is required for Orion results")
+        else:
+            cs = result["compile_stats"]
+            if not isinstance(cs, dict):
+                raise ProvenanceError("compile_stats must be an object")
+            for field_name in ("compile_count", "cache_hits", "cache_misses"):
+                value = _require(cs, field_name)
+                if not isinstance(value, int) or value < 0:
+                    raise ProvenanceError(f"compile_stats.{field_name} must be a non-negative integer")
+
+        if not isinstance(result.get("fallback_events"), list):
+            raise ProvenanceError("fallback_events list is required for Orion results")
+
+        if result.get("thermal_protocol") not in THERMAL_PROTOCOLS:
+            raise ProvenanceError("thermal_protocol is required for Orion results")
+
+    raw_artifacts = result.get("raw_artifacts")
+    if is_v2:
+        if not isinstance(result.get("run_id"), str) or not result["run_id"]:
+            raise ProvenanceError("run_id is required for v2 results")
+        if not isinstance(result.get("tier"), str) or not result["tier"]:
+            raise ProvenanceError("tier is required for v2 results")
+        if result.get("thermal_protocol") not in THERMAL_PROTOCOLS:
+            raise ProvenanceError("thermal_protocol is required for v2 results")
+        if not isinstance(result.get("thermal_samples"), list) or not result["thermal_samples"]:
+            raise ProvenanceError("thermal_samples are required for v2 results")
+    if is_v2 and not raw_artifacts:
+        raise ProvenanceError("raw_artifacts is required for v2 results")
+    if raw_artifacts:
+        if not isinstance(raw_artifacts, dict):
+            raise ProvenanceError("raw_artifacts must be an object")
+        if result_path is None:
+            raise ProvenanceError("raw artifacts require a result file path for verification")
+        run_root = result_path.parent.parent
+        for name, record in raw_artifacts.items():
+            if not isinstance(name, str) or not isinstance(record, dict):
+                raise ProvenanceError("raw_artifacts must contain named artifact records")
+            path = record.get("path")
+            digest = record.get("sha256")
+            if not isinstance(path, str) or Path(path).is_absolute() or not _is_sha256(digest):
+                raise ProvenanceError("raw artifact records require a relative path and SHA-256")
+            artifact_path = (result_path.parent / path).resolve()
+            if run_root not in artifact_path.parents or not artifact_path.is_file():
+                raise ProvenanceError(f"raw artifact escapes run directory: {name}")
+            if sha256_file(artifact_path) != digest:
+                raise ProvenanceError(f"raw artifact hash mismatch: {name}")
+
+    # Optional fields
+    if result.get("run_id") is None:
+        warnings.append("run_id is absent")
+    if result.get("tier") is None:
+        warnings.append("tier is absent")
+    if result.get("quality") is None and require_orion:
+        warnings.append("quality metrics absent for Orion result")
+    if not result.get("thermal_samples"):
+        warnings.append("thermal_samples is empty")
+    if result.get("energy") is None and require_orion:
+        warnings.append("energy stats absent for Orion result")
+
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# Serialization helpers
+# ---------------------------------------------------------------------------
+
+
+def _to_serializable(obj: Any) -> Any:
+    if hasattr(obj, "__dataclass_fields__"):
+        return {k: _to_serializable(v) for k, v in asdict(obj).items()}
+    if isinstance(obj, dict):
+        return {k: _to_serializable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_serializable(v) for v in obj]
+    return obj
+
+
+def provenance_from_manifest(manifest: BaselineManifest) -> Provenance:
+    """Convert a :class:`BaselineManifest` to :class:`Provenance`."""
+    return Provenance(
+        revisions=RevisionIdentity(
+            voxtream_revision=manifest.voxtream_revision,
+            voxtream_dirty=manifest.voxtream_dirty,
+            orion_revision=manifest.orion_revision,
+            orion_dirty=manifest.orion_dirty,
+            orion_compiler_flags=manifest.orion_compiler_flags,
+            orion_build_command=manifest.orion_build_command,
+        ),
+        artifacts=manifest.artifacts,
+    )

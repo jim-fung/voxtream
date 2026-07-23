@@ -12,19 +12,30 @@ from voxtream.config import SpeechGeneratorConfig
 from voxtream.model import Model, ModelConfig
 
 
+def resolve_generator_asset_paths(config: SpeechGeneratorConfig) -> Dict[str, Path]:
+    """Resolve every Hugging Face file consumed by generator construction."""
+    return {
+        "model_config": Path(hf_hub_download(
+            config.model_repo, config.model_config_name, token=config.hf_token
+        )),
+        "phoneme_dictionary": Path(hf_hub_download(
+            config.model_repo, config.phoneme_dict_name, token=config.hf_token
+        )),
+        "model_checkpoint": Path(hf_hub_download(
+            config.model_repo, config.model_name, token=config.hf_token
+        )),
+        "mimi_checkpoint": Path(hf_hub_download(config.mimi_repo, config.mimi_name)),
+    }
+
+
 def load_generator_assets(
     config: SpeechGeneratorConfig,
 ) -> Tuple[Dict, dict, Path]:
     """Fetch checkpoint-adjacent metadata without instantiating a Torch model."""
-    model_config_path = hf_hub_download(
-        config.model_repo, config.model_config_name, token=config.hf_token
-    )
-    phoneme_dict_path = hf_hub_download(
-        config.model_repo, config.phoneme_dict_name, token=config.hf_token
-    )
-    model_weight_path = hf_hub_download(
-        config.model_repo, config.model_name, token=config.hf_token
-    )
+    paths = resolve_generator_asset_paths(config)
+    model_config_path = paths["model_config"]
+    phoneme_dict_path = paths["phoneme_dictionary"]
+    model_weight_path = paths["model_checkpoint"]
     with open(phoneme_dict_path) as f:
         phone_to_token = json.load(f)
     with open(model_config_path) as f:

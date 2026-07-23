@@ -20,14 +20,71 @@ Examples::
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 
 import pandas as pd
 
 from voxtream.config import SpeechGeneratorConfig
-from voxtream.utils.benchmark import result_to_json, run_benchmark
+from voxtream.utils.benchmark import (
+    RunLayout,
+    THERMAL_PROTOCOLS,
+    freeze_voxtream_baseline,
+    provenance_from_manifest,
+    result_to_json,
+    run_benchmark,
+    validate_result_provenance,
+)
 from voxtream.utils.generator import existing_file, set_seed
+from voxtream.utils.provenance import artifact_record
+
+
+def _freeze_benchmark_inputs(
+    *, repo_root: Path, config: SpeechGeneratorConfig, generator_config: Path,
+    speaking_rate_config: Path | None, corpus_path: Path, meta_rows: list[dict],
+    layout: RunLayout,
+) -> tuple[object, dict[str, dict[str, str]], object]:
+    """Freeze the exact files consumed by a qualified benchmark run."""
+    from voxtream.utils.generator.setup import resolve_generator_asset_paths
+
+    asset_paths = resolve_generator_asset_paths(config)
+    checkpoint_path = asset_paths["model_checkpoint"]
+    model_config_path = asset_paths["model_config"]
+    inputs: dict[str, Path] = {
+        "generator_config": generator_config,
+        "corpus": corpus_path,
+        **asset_paths,
+    }
+    if speaking_rate_config is not None:
+        inputs["speaking_rate_config"] = speaking_rate_config
+    for index, row in enumerate(meta_rows):
+        inputs[f"prompt_audio_{index:03d}"] = Path(row["prompt_audio"])
+    manifest = freeze_voxtream_baseline(
+        repo_root=repo_root,
+        model_checkpoint=checkpoint_path,
+        model_config=model_config_path,
+        generator_config=generator_config,
+        corpus_path=corpus_path,
+        input_artifacts=inputs,
+    )
+    manifest_path = layout.manifest_path("inputs-manifest.json")
+    manifest_path.write_text(manifest.to_json() + "\n")
+    return provenance_from_manifest(manifest), {
+        "baseline_manifest": {
+            "path": str(Path("..") / manifest_path.relative_to(layout.root)),
+            "sha256": artifact_record(manifest_path)["sha256"],
+        },
+    }, manifest
+
+
+def _write_result_manifest(manifest, result_path: Path, layout: RunLayout) -> Path:
+    """Write the post-run manifest that content-addresses the final raw JSON."""
+    manifest.baseline_json_path = str(result_path.resolve())
+    manifest.artifacts.baseline_json_sha256 = artifact_record(result_path)["sha256"]
+    manifest_path = layout.manifest_path("baseline-manifest.json")
+    manifest_path.write_text(manifest.to_json() + "\n")
+    return manifest_path
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -41,6 +98,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Compile the graph (torch.compile) before timing.",
     )
+    parser.add_argument(
+        "--runs-dir", type=Path, default=Path("experiments/benchmark-runs"),
+        help="Parent directory for immutable qualified benchmark runs.",
+    )
+    parser.add_argument("--thermal-protocol", choices=sorted(THERMAL_PROTOCOLS), default="warm-steady")
     parser.add_argument(
         "-cfg",
         "--config",
@@ -181,27 +243,56 @@ def main(argv: list[str] | None = None) -> int:
     meta_df = pd.read_csv(args.meta)
     meta_rows = meta_df.to_dict("records")
 
-    result = run_benchmark(
-        config=config,
-        spk_rate_config=spk_rate_config,
-        meta_rows=meta_rows,
-        device=args.device,
-        compile=args.compile,
-        text_mode=args.text_mode,
-        warmup=not args.no_warmup,
-        transformer_backend=args.transformer_backend,
-        quantize=args.quantize,
-        quantize_bits=args.quantize_bits,
-    )
+    repo_root = Path(__file__).resolve().parents[1]
+    layout = RunLayout(args.runs_dir)
+    layout.create()
+    completed = False
+    try:
+        provenance, raw_artifacts, manifest = _freeze_benchmark_inputs(
+            repo_root=repo_root, config=config, generator_config=Path(args.config),
+            speaking_rate_config=Path(args.spk_rate_config) if spk_rate_config is not None else None,
+            corpus_path=Path(args.meta), meta_rows=meta_rows, layout=layout,
+        )
+        result = run_benchmark(
+            config=config,
+            spk_rate_config=spk_rate_config,
+            meta_rows=meta_rows,
+            device=args.device,
+            compile=args.compile,
+            text_mode=args.text_mode,
+            warmup=not args.no_warmup,
+            transformer_backend=args.transformer_backend,
+            quantize=args.quantize,
+            quantize_bits=args.quantize_bits,
+            provenance=provenance,
+            run_id=layout.run_id,
+            tier="whole-stream",
+            thermal_protocol=args.thermal_protocol,
+            raw_artifacts=raw_artifacts,
+        )
 
-    result_json = result_to_json(result)
+        result_json = result_to_json(result)
 
-    if args.output:
-        Path(args.output).write_text(result_json)
-        print(f"Wrote benchmark JSON to {args.output}")
+        result_path = layout.benchmark_path()
+        result_path.write_text(result_json)
+        validate_result_provenance(result_path)
+        _write_result_manifest(manifest, result_path, layout)
+        if args.output:
+            requested_output = Path(args.output)
+            if requested_output.exists():
+                raise FileExistsError(f"refusing to overwrite benchmark output: {requested_output}")
+            requested_output.parent.mkdir(parents=True, exist_ok=True)
+            requested_output.symlink_to(result_path.resolve())
+            print(f"Linked benchmark JSON at {args.output}")
+        else:
+            print(f"Wrote benchmark JSON to {result_path}")
 
-    _print_summary(result_json)
-    return 0
+        _print_summary(result_json)
+        completed = True
+        return 0
+    finally:
+        if not completed:
+            shutil.rmtree(layout.root, ignore_errors=True)
 
 
 def baseline(argv: list[str] | None = None) -> int:
@@ -248,6 +339,11 @@ def baseline(argv: list[str] | None = None) -> int:
         default=repo_root / "configs" / "speaking_rate.json",
     )
     parser.add_argument("--text-mode", default="streaming")
+    parser.add_argument(
+        "--runs-dir", type=Path, default=repo_root / "experiments" / "benchmark-runs",
+        help="Parent directory for immutable qualified benchmark runs.",
+    )
+    parser.add_argument("--thermal-protocol", choices=sorted(THERMAL_PROTOCOLS), default="warm-steady")
     args = parser.parse_args(argv)
 
     set_seed()
@@ -265,32 +361,46 @@ def baseline(argv: list[str] | None = None) -> int:
     for row in meta_rows:
         row["prompt_audio"] = str(repo_root / row["prompt_audio"])
 
-    result = run_benchmark(
-        config=config,
-        spk_rate_config=spk_rate_config,
-        meta_rows=meta_rows,
-        device=args.device,
-        compile=args.compile,
-        text_mode=args.text_mode,
-        warmup=True,
-        transformer_backend=args.transformer_backend,
-        quantize=args.quantize,
-        quantize_bits=args.quantize_bits,
-    )
+    layout = RunLayout(args.runs_dir)
+    layout.create()
+    completed = False
+    try:
+        provenance, raw_artifacts, manifest = _freeze_benchmark_inputs(
+            repo_root=repo_root, config=config, generator_config=Path(args.config),
+            speaking_rate_config=Path(args.spk_rate_config) if spk_rate_config is not None else None,
+            corpus_path=repo_root / "assets" / "benchmark" / "meta.csv",
+            meta_rows=meta_rows, layout=layout,
+        )
+        result = run_benchmark(
+            config=config,
+            spk_rate_config=spk_rate_config,
+            meta_rows=meta_rows,
+            device=args.device,
+            compile=args.compile,
+            text_mode=args.text_mode,
+            warmup=True,
+            transformer_backend=args.transformer_backend,
+            quantize=args.quantize,
+            quantize_bits=args.quantize_bits,
+            provenance=provenance,
+            run_id=layout.run_id,
+            tier="whole-stream",
+            thermal_protocol=args.thermal_protocol,
+            raw_artifacts=raw_artifacts,
+        )
 
-    out_dir = repo_root / "benchmarks"
-    out_dir.mkdir(exist_ok=True)
-    suffix = "-compiled" if args.compile else ""
-    if args.quantize:
-        suffix += f"-q{args.quantize_bits}g{args.quantize}"
-    out_path = out_dir / (
-        f"baseline-{result.backend.transformer_backend}-{result.backend.device}{suffix}.json"
-    )
-    result_json = result_to_json(result)
-    out_path.write_text(result_json)
-    print(f"Wrote canonical baseline to {out_path}")
-    _print_summary(result_json)
-    return 0
+        out_path = layout.benchmark_path("baseline.json")
+        result_json = result_to_json(result)
+        out_path.write_text(result_json)
+        validate_result_provenance(out_path)
+        _write_result_manifest(manifest, out_path, layout)
+        print(f"Wrote canonical baseline to {out_path}")
+        _print_summary(result_json)
+        completed = True
+        return 0
+    finally:
+        if not completed:
+            shutil.rmtree(layout.root, ignore_errors=True)
 
 
 if __name__ == "__main__":

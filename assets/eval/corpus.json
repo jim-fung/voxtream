@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Fixed evaluation corpus for VoXtream Apple Silicon realtime optimization. Pinned prompts, texts, languages, and rate levels used to (a) detect quality regressions across devices/backends and (b) produce golden tensors for bitwise comparison. Do not edit entries without bumping the corpus version.",
   "speakers": {
     "english_male": {
@@ -72,7 +72,12 @@
     "long_sv": "However, most contemporary systems implicitly assume that speaking rate is static across an utterance.",
     "edge_empty_trailing": "This sentence ends with several spaces and a pause.   ",
     "edge_long_no_punct": "the quick brown fox jumps over the lazy dog and then continues running across the field toward the horizon without stopping",
-    "edge_repeated_words": "very very very very very very very very slow slow slow slow fast fast fast fast fast"
+    "edge_repeated_words": "very very very very very very very very slow slow slow slow fast fast fast fast fast",
+    "edge_boundary_minimal": "Hi.",
+    "edge_boundary_exact_bucket": "The cat sat.",
+    "edge_repeated_phoneme": "bah bah bah bah bah bah bah bah bah bah bah bah",
+    "edge_cancellation_long": "This is a long text designed for mid stream cancellation testing. The generator should be able to stop cleanly when the consumer disconnects, without corrupting internal state for the next request. The text continues well beyond the point at which cancellation is expected to occur, ensuring that the cancellation path is exercised at a representative mid utterance position rather than only at the very start or end of generation.",
+    "edge_single_word": "Hello"
   },
   "rate_levels": [1, 2, 3, 4, 5, 6, 7],
   "default_rate": 4.0,
@@ -242,6 +247,41 @@
       "id": "EN-M-EDGE-TRAILING",
       "speaker": "english_male",
       "text": "edge_empty_trailing",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-EDGE-MINIMAL",
+      "speaker": "english_female",
+      "text": "edge_boundary_minimal",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-EDGE-BUCKET",
+      "speaker": "english_male",
+      "text": "edge_boundary_exact_bucket",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-EDGE-PHONEME",
+      "speaker": "english_female",
+      "text": "edge_repeated_phoneme",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-EDGE-CANCEL",
+      "speaker": "english_male",
+      "text": "edge_cancellation_long",
+      "text_mode": "streaming",
+      "speaking_rate": 4.0
+    },
+    {
+      "id": "EN-F-EDGE-SINGLE",
+      "speaker": "english_female",
+      "text": "edge_single_word",
       "text_mode": "non_streaming",
       "speaking_rate": null
     }

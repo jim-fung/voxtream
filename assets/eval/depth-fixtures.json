@@ -1,0 +1,67 @@
+{
+  "version": "1.1.0",
+  "description": "Deterministic depth-transformer golden tensor contract for backend parity testing (VXANE-A006). voxtream.backends.orion.fixtures generates content-addressed hidden states, positions, causal masks, and codebook embeddings for every scenario without relying on a host RNG.",
+  "seed": 7,
+  "batch_size": 2,
+  "generator": "arange-f32-v1",
+  "tensor_names": ["hidden", "positions", "prefix_mask", "codebook_embedding"],
+  "depth_config": {
+    "layers": 4,
+    "heads": 8,
+    "kv_heads": 2,
+    "dim": 1024,
+    "hidden_dim": 8192,
+    "max_seq_len": 16
+  },
+  "scenarios": [
+    {
+      "id": "prefix-1-guided-step0",
+      "description": "Single-token prefix, guided, first step. Minimal non-empty KV cache.",
+      "prefix_tokens": 1,
+      "cfg_branch": "guided",
+      "codebook_step": 0
+    },
+    {
+      "id": "prefix-8-guided-step0",
+      "description": "Half-bucket prefix, guided, first step. Mid-range KV cache.",
+      "prefix_tokens": 8,
+      "cfg_branch": "guided",
+      "codebook_step": 0
+    },
+    {
+      "id": "prefix-15-guided-step0",
+      "description": "Full-bucket-minus-one prefix, guided, first step. Near-maximum KV cache before wrap.",
+      "prefix_tokens": 15,
+      "cfg_branch": "guided",
+      "codebook_step": 0
+    },
+    {
+      "id": "prefix-8-unguided-step0",
+      "description": "Half-bucket prefix, CFG unguided branch, first step. Exercises the negative-guidance path.",
+      "prefix_tokens": 8,
+      "cfg_branch": "unguided",
+      "codebook_step": 0
+    },
+    {
+      "id": "prefix-8-guided-step7",
+      "description": "Half-bucket prefix, guided, middle dependent codebook step.",
+      "prefix_tokens": 8,
+      "cfg_branch": "guided",
+      "codebook_step": 7
+    },
+    {
+      "id": "prefix-8-guided-step14",
+      "description": "Half-bucket prefix, guided, last dependent codebook step. Exercises the final-step codebook path.",
+      "prefix_tokens": 8,
+      "cfg_branch": "guided",
+      "codebook_step": 14
+    },
+    {
+      "id": "prefix-15-unguided-step14",
+      "description": "Maximum prefix, unguided, last step. Worst-case cache and last-step combined.",
+      "prefix_tokens": 15,
+      "cfg_branch": "unguided",
+      "codebook_step": 14
+    }
+  ]
+}

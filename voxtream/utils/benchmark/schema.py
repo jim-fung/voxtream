@@ -4,6 +4,12 @@ Every benchmark run produces a :class:`BenchmarkResult` which can be
 serialized to JSON via :func:`result_to_dict` / :func:`result_to_json`.
 The schema version is bumped when the JSON shape changes incompatibly,
 allowing downstream comparison tools to validate.
+
+Version 2.0.0 adds evidence provenance (VXANE-A004): revision identity,
+artifact identity, compile/cache stats, native stage timings, thermal
+protocol and samples, energy, fallback events, quality metrics, and raw
+artifact linkage.  All new fields default to ``None`` / empty so legacy
+v1 results remain deserializable.
 """
 
 from __future__ import annotations
@@ -12,7 +18,15 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "2.0.0"
+
+V1_SCHEMA_VERSION = "1.0.0"
+COMPATIBLE_VERSIONS = {V1_SCHEMA_VERSION, SCHEMA_VERSION}
+
+
+# ---------------------------------------------------------------------------
+# v1 core dataclasses (fields preserved, extended with optional v2 fields)
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -26,6 +40,12 @@ class EnvironmentInfo:
     chip: str | None
     cpu_count: int
     memory_gb: float
+    macos_build: str | None = None
+    kernel_version: str | None = None
+    mlx_version: str | None = None
+    power_mode: str | None = None
+    thermal_state: str | None = None
+    private_frameworks: list[str] | None = None
 
 
 @dataclass
@@ -91,6 +111,92 @@ class CaseMetrics:
     peak_memory_mb: float | None = None
 
 
+# ---------------------------------------------------------------------------
+# v2 provenance dataclasses (VXANE-A004)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RevisionIdentity:
+    """Git revisions and dirty state for both repositories."""
+
+    voxtream_revision: str | None = None
+    voxtream_dirty: bool | None = None
+    orion_revision: str | None = None
+    orion_dirty: bool | None = None
+    orion_compiler_flags: str | None = None
+    orion_build_command: str | None = None
+
+
+@dataclass
+class ArtifactIdentity:
+    """Content-addressed hashes of model/config/corpus/graph artifacts."""
+
+    model_checkpoint_sha256: str | None = None
+    model_config_sha256: str | None = None
+    generator_config_sha256: str | None = None
+    corpus_sha256: str | None = None
+    baseline_json_sha256: str | None = None
+    graph_hash: str | None = None
+    plan_hash: str | None = None
+    weight_manifest_sha256: str | None = None
+    input_artifacts: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+@dataclass
+class Provenance:
+    """Container grouping revision and artifact identity."""
+
+    revisions: RevisionIdentity = field(default_factory=RevisionIdentity)
+    artifacts: ArtifactIdentity = field(default_factory=ArtifactIdentity)
+
+
+@dataclass
+class CompileStats:
+    """Compiler/cache accounting for ANE program lifecycle."""
+
+    compile_count: int = 0
+    cache_hits: int = 0
+    cache_misses: int = 0
+    fallback_count: int = 0
+    fallback_reasons: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ThermalSample:
+    """Single thermal/power observation during a benchmark run."""
+
+    timestamp_ms: float
+    thermal_state: str | None = None
+    power_watts: float | None = None
+
+
+@dataclass
+class EnergyStats:
+    samples: list[ThermalSample] = field(default_factory=list)
+    total_joules: float | None = None
+
+
+@dataclass
+class QualityMetrics:
+    """Numerical quality comparison against a reference backend."""
+
+    max_abs_error: float | None = None
+    nrmse: float | None = None
+    logit_max_abs_error: float | None = None
+    token_agreement: float | None = None
+
+
+@dataclass
+class FallbackEvent:
+    """A single fallback from ANE to host during a run."""
+
+    case_id: str
+    stage: str
+    reason: str
+    elapsed_ms: float
+
+
 @dataclass
 class BenchmarkResult:
     schema_version: str
@@ -101,6 +207,17 @@ class BenchmarkResult:
     compile: bool
     cases: list[CaseMetrics]
     aggregate: dict[str, Any] = field(default_factory=dict)
+    run_id: str | None = None
+    tier: str | None = None
+    provenance: Provenance | None = None
+    compile_stats: CompileStats | None = None
+    quality: QualityMetrics | None = None
+    thermal_protocol: str | None = None
+    thermal_samples: list[ThermalSample] = field(default_factory=list)
+    energy: EnergyStats | None = None
+    fallback_events: list[FallbackEvent] = field(default_factory=list)
+    raw_artifacts: dict[str, dict[str, str]] = field(default_factory=dict)
+    baseline_reference: str | None = None
 
 
 def _to_serializable(obj: Any) -> Any:
@@ -115,7 +232,32 @@ def _to_serializable(obj: Any) -> Any:
 
 
 def result_to_dict(result: BenchmarkResult) -> dict[str, Any]:
-    return _to_serializable(result)
+    serialized = _to_serializable(result)
+    if result.schema_version == V1_SCHEMA_VERSION:
+        for field_name in (
+            "run_id",
+            "tier",
+            "provenance",
+            "compile_stats",
+            "quality",
+            "thermal_protocol",
+            "thermal_samples",
+            "energy",
+            "fallback_events",
+            "raw_artifacts",
+            "baseline_reference",
+        ):
+            serialized.pop(field_name, None)
+        for field_name in (
+            "macos_build",
+            "kernel_version",
+            "mlx_version",
+            "power_mode",
+            "thermal_state",
+            "private_frameworks",
+        ):
+            serialized["environment"].pop(field_name, None)
+    return serialized
 
 
 def result_to_json(result: BenchmarkResult, indent: int = 2) -> str:

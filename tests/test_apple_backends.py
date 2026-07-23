@@ -34,6 +34,12 @@ def test_orion_spike_encodes_required_decode_bucket_and_abi():
     assert spike.requires_manual_causal_attention
 
 
+def test_orion_depth_contract_matches_backend_spec():
+    spike = OrionLayerSpike()
+    assert spike.channels == DEPTH_SPEC.dim
+    assert spike.sequence_bucket == DEPTH_SPEC.max_seq_len
+
+
 def test_mlx_specs_match_all_three_voxtream_transformers():
     assert (PHONE_SPEC.num_layers, PHONE_SPEC.num_heads, PHONE_SPEC.num_kv_heads) == (6, 8, 2)
     assert (TEMPORAL_SPEC.num_layers, TEMPORAL_SPEC.num_heads, TEMPORAL_SPEC.num_kv_heads) == (12, 16, 4)

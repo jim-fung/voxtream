@@ -34,7 +34,7 @@ class TestCorpusLoading:
     def test_load_corpus_from_default_path(self):
         corpus = load_corpus()
         assert isinstance(corpus, Corpus)
-        assert corpus.version == "1.0.0"
+        assert corpus.version == "1.1.0"
 
     def test_corpus_has_all_expected_speakers(self):
         corpus = load_corpus()
