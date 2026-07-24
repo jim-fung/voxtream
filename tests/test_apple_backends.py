@@ -90,8 +90,11 @@ def test_speech_generator_rejects_unsupported_backend_options(monkeypatch):
 def test_orion_depth_plan_is_valid_and_uses_single_uniform_surface():
     plan = create_depth_layer_plan(0)
     validate_plan(plan)
-    assert plan.inputs[0].name == plan.outputs[0].name == "hidden"
+    assert plan.inputs[0].name == "hidden"
+    assert plan.outputs[0].name == "hidden_out"
     assert plan.inputs[0].declared_shape == (1, 1024, 1, 16)
+    assert plan.inputs[0].dtype == "float16"
+    assert plan.inputs[0].layout == "packed-NCHW-prefix"
 
 
 def test_orion_rejects_invalid_depth_layer():
@@ -99,3 +102,10 @@ def test_orion_rejects_invalid_depth_layer():
 
     with pytest.raises(ValueError, match=r"\[0, 3\]"):
         create_depth_layer_plan(4)
+
+
+def test_orion_rejects_nonfixed_bucket():
+    import pytest
+
+    with pytest.raises(ValueError, match="fixed bucket 16"):
+        create_depth_layer_plan(0, bucket=32)

@@ -18,6 +18,8 @@ class OrionBinding:
     name: str
     declared_shape: tuple[int, int, int, int]
     allocation_shape: tuple[int, int, int, int]
+    dtype: str = "float16"
+    layout: str = "packed-NCHW-prefix"
     packed_prefix: bool = True
 
 
@@ -39,8 +41,8 @@ def create_depth_layer_plan(layer: int, *, bucket: int = DECODE_BUCKET) -> Orion
     """Return a single-input/single-output fp16 layer plan for depth decoding."""
     if layer < 0 or layer >= 4:
         raise ValueError("VoXtream depth layer must be in [0, 3]")
-    if bucket < DECODE_BUCKET:
-        raise ValueError(f"ANE decode bucket must be at least {DECODE_BUCKET}")
+    if bucket != DECODE_BUCKET:
+        raise ValueError(f"ANE depth layer requires the fixed bucket {DECODE_BUCKET}")
     spike = OrionLayerSpike(sequence_bucket=bucket, input_shape=(1, 1024, 1, bucket))
     shape = spike.input_shape
     # One input/output avoids multi-surface ordering at this initial spike;
@@ -50,14 +52,14 @@ def create_depth_layer_plan(layer: int, *, bucket: int = DECODE_BUCKET) -> Orion
         channels=spike.channels,
         bucket=bucket,
         inputs=(OrionBinding("hidden", shape, shape),),
-        outputs=(OrionBinding("hidden", shape, shape),),
+        outputs=(OrionBinding("hidden_out", shape, shape),),
     )
 
 
 def validate_plan(plan: OrionLayerPlan) -> None:
     """Reject any plan that violates documented Orion ABI invariants."""
-    if plan.bucket < DECODE_BUCKET:
-        raise ValueError("decode bucket is below Orion's minimum IOSurface bucket")
+    if plan.bucket != DECODE_BUCKET:
+        raise ValueError("depth layer plan must use Orion's fixed decode bucket")
     for bindings in (plan.inputs, plan.outputs):
         names = [binding.name for binding in bindings]
         if names != sorted(names):
@@ -68,6 +70,10 @@ def validate_plan(plan: OrionLayerPlan) -> None:
         for binding in bindings:
             if binding.declared_shape[0] != 1 or binding.declared_shape[2] != 1:
                 raise ValueError("ANE tensors must be [1, C, 1, S]")
+            if binding.declared_shape[3] != DECODE_BUCKET:
+                raise ValueError("ANE depth tensors must use the fixed sequence bucket")
+            if binding.dtype != "float16" or binding.layout != "packed-NCHW-prefix":
+                raise ValueError("ANE depth tensors must use packed NCHW float16")
             if not binding.packed_prefix:
                 raise ValueError("ANE data must be packed at the IOSurface prefix")
     if plan.attention != "manual_qk_softmax_v":

@@ -61,6 +61,58 @@ def generate_depth_fixture(scenario_id: str, path: Path | str = FIXTURE_PATH) ->
     }
 
 
+def generate_orion_layer_fixture(
+    scenario_id: str, path: Path | str = FIXTURE_PATH
+) -> dict[str, np.ndarray]:
+    """Generate a full-bucket, batch-2 logical fixture for separate ANE evaluations.
+
+    The two batch entries are qualification cases, not one physical Orion batch.
+    Each entry must be packed independently with :func:`pack_orion_hidden`.
+    """
+    spec = load_depth_fixture_spec(path)
+    scenario = next((item for item in spec["scenarios"] if item["id"] == scenario_id), None)
+    if scenario is None:
+        raise KeyError(f"Unknown depth fixture scenario: {scenario_id!r}")
+    batch_size = spec["batch_size"]
+    offset = spec["seed"] + scenario["codebook_step"] * 100 + (
+        50 if scenario["cfg_branch"] == "unguided" else 0
+    )
+    hidden = (
+        np.arange(batch_size * DECODE_BUCKET * DEPTH_SPEC.dim, dtype=np.float32)
+        + offset
+    ).reshape(batch_size, DECODE_BUCKET, DEPTH_SPEC.dim) / DEPTH_SPEC.dim
+    positions = np.broadcast_to(
+        np.arange(DECODE_BUCKET, dtype=np.int64), (batch_size, DECODE_BUCKET)
+    ).copy()
+    causal_mask = np.tril(
+        np.ones((batch_size, DECODE_BUCKET, DECODE_BUCKET), dtype=np.bool_)
+    )
+    return {"hidden": hidden, "positions": positions, "causal_mask": causal_mask}
+
+
+def pack_orion_hidden(hidden: np.ndarray) -> np.ndarray:
+    """Pack one logical ``[S,D]`` tensor as Orion ``[1,D,1,S]`` FP16."""
+    array = np.asarray(hidden)
+    if array.shape == (1, DECODE_BUCKET, DEPTH_SPEC.dim):
+        array = array[0]
+    if array.shape != (DECODE_BUCKET, DEPTH_SPEC.dim):
+        raise ValueError("Orion hidden input must be one [16,1024] batch entry")
+    if array.dtype not in (np.dtype("float16"), np.dtype("float32")):
+        raise ValueError("Orion hidden input must be float16 or float32")
+    if not np.isfinite(array).all():
+        raise ValueError("Orion hidden input must be finite")
+    return np.ascontiguousarray(array.astype(np.float16).T[None, :, None, :])
+
+
+def unpack_orion_hidden(packed: np.ndarray, *, dtype=np.float32) -> np.ndarray:
+    """Unpack Orion ``[1,D,1,S]`` bytes to one logical ``[S,D]`` tensor."""
+    array = np.asarray(packed)
+    expected = (1, DEPTH_SPEC.dim, 1, DECODE_BUCKET)
+    if array.shape != expected or array.dtype != np.float16:
+        raise ValueError(f"packed Orion hidden tensor must be float16 {expected}")
+    return np.ascontiguousarray(array[0, :, 0, :].T.astype(dtype))
+
+
 def fixture_tensor_hashes(scenario_id: str, path: Path | str = FIXTURE_PATH) -> dict[str, str]:
     """Return content identities for the generated scenario tensors."""
     return {name: _tensor_sha256(array) for name, array in generate_depth_fixture(scenario_id, path).items()}

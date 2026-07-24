@@ -11,15 +11,24 @@ import pytest
 from voxtream.backends.interface import DEPTH_SPEC
 from voxtream.backends.orion import DECODE_BUCKET
 from voxtream.backends.orion import export as orion_export
-from voxtream.backends.orion.fixtures import fixture_tensor_hashes, generate_depth_fixture
+from voxtream.backends.orion.fixtures import (
+    fixture_tensor_hashes,
+    generate_depth_fixture,
+    generate_orion_layer_fixture,
+    pack_orion_hidden,
+)
 from voxtream.backends.orion.export import (
+    LAYER_REFERENCE_ARCHIVE,
+    LAYER_REFERENCE_ARRAY_NAMES,
     MANIFEST_NAME,
+    LEGACY_SCHEMA_VERSION,
     REFERENCE_ARCHIVE,
     REFERENCE_ARRAY_NAMES,
     SCHEMA_VERSION,
     WEIGHTS_ARCHIVE,
     _array_sha256,
     _manifest_identity,
+    _validate_layer_references,
     validate_depth_export_manifest,
 )
 from voxtream.utils.provenance import artifact_record
@@ -69,7 +78,7 @@ def _fixture(tmp_path):
     )
     np.savez(tmp_path / REFERENCE_ARCHIVE, **references)
     manifest = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": LEGACY_SCHEMA_VERSION,
         "source": {
             "checkpoint": artifact_record(checkpoint),
             "model_config": artifact_record(model_config),
@@ -128,6 +137,24 @@ def test_manifest_identity_ignores_identity_field(tmp_path):
 
 def test_validate_depth_export_manifest_accepts_content_addressed_fixture(tmp_path):
     validate_depth_export_manifest(_fixture(tmp_path))
+
+
+def test_current_manifest_requires_blob_export(tmp_path):
+    path = _fixture(tmp_path)
+    manifest = _manifest(path)
+    manifest["schema_version"] = SCHEMA_VERSION
+    _write_manifest(path, manifest)
+    with pytest.raises(ValueError, match="lacks required BLOBFILE"):
+        validate_depth_export_manifest(path)
+
+
+def test_previous_manifest_schema_is_not_accepted_as_current(tmp_path):
+    path = _fixture(tmp_path)
+    manifest = _manifest(path)
+    manifest["schema_version"] = "voxtream.orion.depth-export/1.1"
+    _write_manifest(path, manifest)
+    with pytest.raises(ValueError, match="unsupported"):
+        validate_depth_export_manifest(path)
 
 
 def test_validate_depth_export_manifest_rejects_modified_source(tmp_path):
@@ -318,3 +345,154 @@ def test_reference_array_names_are_complete():
         "prefix_output",
         "cached_output",
     }
+
+
+def test_layer_reference_contract_binds_logical_and_packed_tensors(tmp_path):
+    scenario = "prefix-8-guided-step0"
+    fixture = generate_orion_layer_fixture(scenario)
+    arrays = {
+        "hidden": fixture["hidden"],
+        "positions": fixture["positions"],
+        "causal_mask": fixture["causal_mask"],
+        "packed_hidden": np.stack(
+            [pack_orion_hidden(entry) for entry in fixture["hidden"]]
+        ),
+    }
+    previous = fixture["hidden"]
+    for layer in range(DEPTH_SPEC.num_layers):
+        arrays[f"layer_{layer}_input"] = previous
+        output = previous + np.float32(layer + 1)
+        arrays[f"layer_{layer}_output"] = output
+        arrays[f"packed_layer_{layer}_output"] = np.stack(
+            [pack_orion_hidden(entry) for entry in output]
+        )
+        previous = output
+    arrays["final_norm_output"] = previous / np.float32(2)
+    arrays["packed_final_norm_output"] = np.stack(
+        [pack_orion_hidden(entry) for entry in arrays["final_norm_output"]]
+    )
+    path = tmp_path / LAYER_REFERENCE_ARCHIVE
+    np.savez(path, **arrays)
+    record = {
+        "execution_contract": "stateless-full-bucket-one-layer",
+        "orion_consumable": True,
+        "fixture_scenario": scenario,
+        "batch_strategy": "two-separate-batch-one-evaluations",
+        "logical_layout": "BSD",
+        "physical_layout": "packed-NCHW-prefix",
+        "physical_dtype": "float16",
+        "position_semantics": "fixed-zero-through-fifteen",
+        "mask_semantics": "fixed-full-bucket-causal",
+        "batch_size": 2,
+        "sequence_tokens": DECODE_BUCKET,
+        "archive": LAYER_REFERENCE_ARCHIVE,
+        "arrays": [_record(name, array) for name, array in arrays.items()],
+    }
+    with np.load(path) as archive:
+        _validate_layer_references(record, archive, scenario)
+
+    arrays["packed_layer_2_output"] = arrays["packed_layer_2_output"].copy()
+    arrays["packed_layer_2_output"][0, 0, 0, 0, 0] += np.float16(1)
+    np.savez(path, **arrays)
+    record["arrays"] = [_record(name, array) for name, array in arrays.items()]
+    with np.load(path) as archive, pytest.raises(ValueError, match="packed output"):
+        _validate_layer_references(record, archive, scenario)
+
+    arrays["packed_layer_2_output"] = np.stack(
+        [pack_orion_hidden(entry) for entry in arrays["layer_2_output"]]
+    )
+    arrays["packed_final_norm_output"] = arrays["packed_final_norm_output"].copy()
+    arrays["packed_final_norm_output"][0, 0, 0, 0, 0] += np.float16(1)
+    np.savez(path, **arrays)
+    record["arrays"] = [_record(name, array) for name, array in arrays.items()]
+    with np.load(path) as archive, pytest.raises(
+        ValueError, match="final normalization packed output"
+    ):
+        _validate_layer_references(record, archive, scenario)
+
+
+def test_layer_reference_names_cover_every_layer_and_final_norm():
+    assert "final_norm_output" in LAYER_REFERENCE_ARRAY_NAMES
+    assert "packed_final_norm_output" in LAYER_REFERENCE_ARRAY_NAMES
+    for layer in range(DEPTH_SPEC.num_layers):
+        assert f"layer_{layer}_input" in LAYER_REFERENCE_ARRAY_NAMES
+        assert f"layer_{layer}_output" in LAYER_REFERENCE_ARRAY_NAMES
+        assert f"packed_layer_{layer}_output" in LAYER_REFERENCE_ARRAY_NAMES
+
+
+def _build_valid_layer_arrays(scenario):
+    fixture = generate_orion_layer_fixture(scenario)
+    arrays = {
+        "hidden": fixture["hidden"],
+        "positions": fixture["positions"],
+        "causal_mask": fixture["causal_mask"],
+        "packed_hidden": np.stack(
+            [pack_orion_hidden(entry) for entry in fixture["hidden"]]
+        ),
+    }
+    previous = fixture["hidden"]
+    for layer in range(DEPTH_SPEC.num_layers):
+        arrays[f"layer_{layer}_input"] = previous
+        output = previous + np.float32(layer + 1)
+        arrays[f"layer_{layer}_output"] = output
+        arrays[f"packed_layer_{layer}_output"] = np.stack(
+            [pack_orion_hidden(entry) for entry in output]
+        )
+        previous = output
+    arrays["final_norm_output"] = previous / np.float32(2)
+    arrays["packed_final_norm_output"] = np.stack(
+        [pack_orion_hidden(entry) for entry in arrays["final_norm_output"]]
+    )
+    return arrays
+
+
+def _build_layer_record(arrays, scenario):
+    return {
+        "execution_contract": "stateless-full-bucket-one-layer",
+        "orion_consumable": True,
+        "fixture_scenario": scenario,
+        "batch_strategy": "two-separate-batch-one-evaluations",
+        "logical_layout": "BSD",
+        "physical_layout": "packed-NCHW-prefix",
+        "physical_dtype": "float16",
+        "position_semantics": "fixed-zero-through-fifteen",
+        "mask_semantics": "fixed-full-bucket-causal",
+        "batch_size": 2,
+        "sequence_tokens": DECODE_BUCKET,
+        "archive": LAYER_REFERENCE_ARCHIVE,
+        "arrays": [_record(name, array) for name, array in arrays.items()],
+    }
+
+
+def test_layer_reference_rejects_wrong_shape(tmp_path):
+    scenario = "prefix-8-guided-step0"
+    arrays = _build_valid_layer_arrays(scenario)
+    arrays["layer_1_output"] = np.zeros((2, 8, 512), dtype=np.float32)
+    path = tmp_path / LAYER_REFERENCE_ARCHIVE
+    np.savez(path, **arrays)
+    record = _build_layer_record(arrays, scenario)
+    with np.load(path) as archive, pytest.raises(ValueError, match="shape or dtype"):
+        _validate_layer_references(record, archive, scenario)
+
+
+def test_layer_reference_rejects_wrong_dtype(tmp_path):
+    scenario = "prefix-8-guided-step0"
+    arrays = _build_valid_layer_arrays(scenario)
+    arrays["layer_2_output"] = arrays["layer_2_output"].astype(np.float64)
+    path = tmp_path / LAYER_REFERENCE_ARCHIVE
+    np.savez(path, **arrays)
+    record = _build_layer_record(arrays, scenario)
+    with np.load(path) as archive, pytest.raises(ValueError, match="shape or dtype"):
+        _validate_layer_references(record, archive, scenario)
+
+
+def test_layer_reference_rejects_nonfinite_layer_output(tmp_path):
+    scenario = "prefix-8-guided-step0"
+    arrays = _build_valid_layer_arrays(scenario)
+    arrays["layer_0_output"] = arrays["layer_0_output"].copy()
+    arrays["layer_0_output"][0, 0, 0] = np.nan
+    path = tmp_path / LAYER_REFERENCE_ARCHIVE
+    np.savez(path, **arrays)
+    record = _build_layer_record(arrays, scenario)
+    with np.load(path) as archive, pytest.raises(ValueError, match="must be finite"):
+        _validate_layer_references(record, archive, scenario)
