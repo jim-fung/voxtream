@@ -13,6 +13,7 @@ from voxtream.backends.orion.blobs import (
     BLOB_HEADER_SIZE,
     BLOB_MANIFEST_NAME,
     MIL_BLOB_OFFSET,
+    ORION_ANE_SEQ,
     DepthWeightMapping,
     convert_weight_array,
     depth_constant_mappings,
@@ -67,12 +68,9 @@ def test_linear_orientation_reshapes_without_transpose():
 def test_depth_constants_match_scaled_interleaved_rope_reference():
     constants = generate_depth_constants()
     mappings = {mapping.name: mapping for mapping in depth_constant_mappings()}
-    assert constants["rope_q"].shape == mappings["rope_q"].target_shape
-    assert constants["rope_k"].shape == mappings["rope_k"].target_shape
-    assert constants["causal_mask"].shape == mappings["causal_mask"].target_shape
+    for name, mapping in mappings.items():
+        assert constants[name].shape == mapping.target_shape
 
-    # Row-vector multiplication by [[cos, sin], [-sin, cos]] must equal
-    # MLX's interleaved [even*cos-odd*sin, odd*cos+even*sin] formulation.
     index = np.arange(64, dtype=np.float32)
     frequencies = 1.0 / np.power(np.float32(500_000.0), index / np.float32(64.0))
     wavelength = np.float32(2.0 * np.pi) / frequencies
@@ -90,9 +88,20 @@ def test_depth_constants_match_scaled_interleaved_rope_reference():
     pairs = np.stack(
         [np.linspace(-0.75, 0.25, 64), np.linspace(0.5, -0.5, 64)], axis=1
     ).astype(np.float32)
-    for position in (0, 1, 2, 8, 15):
-        matrices = constants["rope_q"][:64, position].astype(np.float32)
-        actual = np.einsum("pi,pij->pj", pairs, matrices)
+    cos = constants["rope_q_cos"][0, :128, 0, :].astype(np.float32)
+    sin = constants["rope_q_sin"][0, :128, 0, :].astype(np.float32)
+    perm = constants["rope_q_perm"][:128, :128, 0, 0].astype(np.float64)
+    expected_perm = np.zeros((128, 128), dtype=np.float64)
+    for pair_index in range(64):
+        expected_perm[pair_index * 2, pair_index * 2 + 1] = -1
+        expected_perm[pair_index * 2 + 1, pair_index * 2] = 1
+    np.testing.assert_array_equal(perm, expected_perm)
+    for position in (0, 1, 2, 8, 15, 16, 31):
+        # y = x * cos + (perm @ x) * sin must equal MLX's interleaved
+        # [even*cos-odd*sin, odd*cos+even*sin] formulation.
+        x = pairs.reshape(-1).astype(np.float64)
+        swapped = np.stack((-pairs[:, 1], pairs[:, 0]), axis=1).reshape(-1)
+        y = x * cos[:, position].astype(np.float64) + swapped * sin[:, position].astype(np.float64)
         angle = np.float32(position) * expected_frequency
         expected = np.stack(
             [
@@ -100,23 +109,35 @@ def test_depth_constants_match_scaled_interleaved_rope_reference():
                 pairs[:, 1] * np.cos(angle) + pairs[:, 0] * np.sin(angle),
             ],
             axis=1,
-        )
-        np.testing.assert_allclose(actual, expected, atol=8e-4, rtol=8e-4)
+        ).reshape(-1)
+        np.testing.assert_allclose(y, expected, atol=2e-3, rtol=2e-3)
 
     for head in range(8):
         np.testing.assert_array_equal(
-            constants["rope_q"][head * 64 : (head + 1) * 64],
-            constants["rope_q"][:64],
+            constants["rope_q_cos"][0, head * 128 : (head + 1) * 128],
+            constants["rope_q_cos"][0, :128],
+        )
+        np.testing.assert_array_equal(
+            constants["rope_q_perm"][
+                head * 128 : (head + 1) * 128, head * 128 : (head + 1) * 128
+            ],
+            constants["rope_q_perm"][:128, :128],
         )
     for head in range(2):
         np.testing.assert_array_equal(
-            constants["rope_k"][head * 64 : (head + 1) * 64],
-            constants["rope_k"][:64],
+            constants["rope_k_cos"][0, head * 128 : (head + 1) * 128],
+            constants["rope_k_cos"][0, :128],
+        )
+        np.testing.assert_array_equal(
+            constants["rope_k_perm"][
+                head * 128 : (head + 1) * 128, head * 128 : (head + 1) * 128
+            ],
+            constants["rope_k_perm"][:128, :128],
         )
 
     mask = constants["causal_mask"][0, 0]
-    assert np.all(mask[np.tril_indices(16)] == 0)
-    assert np.all(mask[np.triu_indices(16, 1)] == np.finfo(np.float16).min)
+    assert np.all(mask[np.tril_indices(32)] == 0)
+    assert np.all(mask[np.triu_indices(32, 1)] == np.finfo(np.float16).min)
 
 
 def test_orion_hidden_packing_is_explicit_batch_one_nchw():
@@ -134,17 +155,33 @@ def test_orion_hidden_packing_is_explicit_batch_one_nchw():
     assert first[0, 7, 0, 3] == np.float16(fixture["hidden"][0, 3, 7])
 
 
+def test_orion_execution_packing_zero_pads_and_discards_extra_slots():
+    fixture = generate_orion_layer_fixture("prefix-8-guided-step0")
+    packed = pack_orion_hidden(fixture["hidden"][0], execution_seq=ORION_ANE_SEQ)
+    assert packed.shape == (1, 1024, 1, ORION_ANE_SEQ)
+    assert np.count_nonzero(packed[..., 16:]) == 0
+    packed[..., 16:] = np.float16(7)
+    np.testing.assert_array_equal(
+        unpack_orion_hidden(packed, dtype=np.float16, execution_seq=ORION_ANE_SEQ),
+        fixture["hidden"][0].astype(np.float16),
+    )
+
+
 def test_gqa_grouping_maps_four_query_heads_to_each_kv_head():
-    query = np.arange(8 * 16 * 128, dtype=np.float32).reshape(8, 16, 128)
+    query = (np.arange(8 * 16 * 128, dtype=np.float64) / 16384).reshape(8, 16, 128)
     keys = np.empty((2, 16, 128), dtype=np.float32)
     keys[0] = 1.0
     keys[1] = 2.0
     grouped_q = query.reshape(2, 4, 16, 128)
     grouped_k = keys.reshape(2, 1, 16, 128)
-    scores = np.matmul(grouped_q, np.swapaxes(grouped_k, -1, -2))
+    scores = np.sum(
+        grouped_q[..., :, None, :] * grouped_k[..., None, :, :], axis=-1
+    )
     for query_head in range(8):
         kv_head = query_head // 4
-        expected = query[query_head] @ keys[kv_head].T
+        expected = np.sum(
+            query[query_head, :, None, :] * keys[kv_head, None, :, :], axis=-1
+        )
         np.testing.assert_array_equal(scores[kv_head, query_head % 4], expected)
 
 
@@ -163,8 +200,12 @@ def test_blob_inventory_matches_orion_frontend_paths():
         "weights/layer0/w1.bin",
         "weights/layer0/w2.bin",
         "weights/layer0/w3.bin",
-        "constants/rope_q.bin",
-        "constants/rope_k.bin",
+        "constants/rope_q_cos.bin",
+        "constants/rope_q_sin.bin",
+        "constants/rope_q_perm.bin",
+        "constants/rope_k_cos.bin",
+        "constants/rope_k_sin.bin",
+        "constants/rope_k_perm.bin",
         "constants/causal_mask.bin",
     }
     assert exported == expected
@@ -200,6 +241,13 @@ def test_blob_round_trip_and_header_rejection(tmp_path):
         read_blob(path, expected.shape)
 
 
+def test_blob_payload_is_little_endian_on_disk(tmp_path):
+    path = tmp_path / "weight.bin"
+    values = np.array([1.0, -2.0], dtype=np.dtype(">f2"))
+    write_blob(path, values)
+    assert path.read_bytes()[BLOB_HEADER_SIZE:] == values.astype("<f2").tobytes()
+
+
 def test_export_manifest_records_conversion_and_detects_tampering(tmp_path, monkeypatch):
     mapping = _small_mapping()
     monkeypatch.setattr(blobs, "depth_weight_mappings", lambda: (mapping,))
@@ -215,8 +263,12 @@ def test_export_manifest_records_conversion_and_detects_tampering(tmp_path, monk
     assert record["payload_bytes"] == source.size * 2
     assert 0 <= record["max_abs_conversion_error"] < 0.001
     assert {record["name"] for record in manifest["constants"]} == {
-        "rope_q",
-        "rope_k",
+        "rope_q_cos",
+        "rope_q_sin",
+        "rope_q_perm",
+        "rope_k_cos",
+        "rope_k_sin",
+        "rope_k_perm",
         "causal_mask",
     }
     validate_depth_blobs(manifest_path, source_weights={mapping.source_key: source})

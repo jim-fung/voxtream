@@ -11,6 +11,7 @@ import pytest
 from voxtream.backends.interface import DEPTH_SPEC
 from voxtream.backends.orion import DECODE_BUCKET
 from voxtream.backends.orion import export as orion_export
+from voxtream.backends.orion.blobs import ORION_ANE_SEQ
 from voxtream.backends.orion.fixtures import (
     fixture_tensor_hashes,
     generate_depth_fixture,
@@ -355,7 +356,7 @@ def test_layer_reference_contract_binds_logical_and_packed_tensors(tmp_path):
         "positions": fixture["positions"],
         "causal_mask": fixture["causal_mask"],
         "packed_hidden": np.stack(
-            [pack_orion_hidden(entry) for entry in fixture["hidden"]]
+            [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in fixture["hidden"]]
         ),
     }
     previous = fixture["hidden"]
@@ -364,12 +365,12 @@ def test_layer_reference_contract_binds_logical_and_packed_tensors(tmp_path):
         output = previous + np.float32(layer + 1)
         arrays[f"layer_{layer}_output"] = output
         arrays[f"packed_layer_{layer}_output"] = np.stack(
-            [pack_orion_hidden(entry) for entry in output]
+            [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in output]
         )
         previous = output
     arrays["final_norm_output"] = previous / np.float32(2)
     arrays["packed_final_norm_output"] = np.stack(
-        [pack_orion_hidden(entry) for entry in arrays["final_norm_output"]]
+        [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in arrays["final_norm_output"]]
     )
     path = tmp_path / LAYER_REFERENCE_ARCHIVE
     np.savez(path, **arrays)
@@ -384,7 +385,14 @@ def test_layer_reference_contract_binds_logical_and_packed_tensors(tmp_path):
         "position_semantics": "fixed-zero-through-fifteen",
         "mask_semantics": "fixed-full-bucket-causal",
         "batch_size": 2,
-        "sequence_tokens": DECODE_BUCKET,
+        "logical_sequence_tokens": DECODE_BUCKET,
+        "execution_sequence_tokens": ORION_ANE_SEQ,
+        "padding": {
+            "input": "zero",
+            "logical_tokens": "[0,16)",
+            "discard_output_tokens": "[16,32)",
+            "causal_mask": "full-execution-causal",
+        },
         "archive": LAYER_REFERENCE_ARCHIVE,
         "arrays": [_record(name, array) for name, array in arrays.items()],
     }
@@ -399,7 +407,7 @@ def test_layer_reference_contract_binds_logical_and_packed_tensors(tmp_path):
         _validate_layer_references(record, archive, scenario)
 
     arrays["packed_layer_2_output"] = np.stack(
-        [pack_orion_hidden(entry) for entry in arrays["layer_2_output"]]
+        [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in arrays["layer_2_output"]]
     )
     arrays["packed_final_norm_output"] = arrays["packed_final_norm_output"].copy()
     arrays["packed_final_norm_output"][0, 0, 0, 0, 0] += np.float16(1)
@@ -420,6 +428,18 @@ def test_layer_reference_names_cover_every_layer_and_final_norm():
         assert f"packed_layer_{layer}_output" in LAYER_REFERENCE_ARRAY_NAMES
 
 
+def test_stateless_layer_replay_resets_decoder_caches():
+    class DepthFormer:
+        reset_count = 0
+
+        def reset_caches(self):
+            self.reset_count += 1
+
+    model = type("Model", (), {"dep_former": DepthFormer()})()
+    orion_export._prepare_stateless_layer_replay(model)
+    assert model.dep_former.reset_count == 1
+
+
 def _build_valid_layer_arrays(scenario):
     fixture = generate_orion_layer_fixture(scenario)
     arrays = {
@@ -427,7 +447,7 @@ def _build_valid_layer_arrays(scenario):
         "positions": fixture["positions"],
         "causal_mask": fixture["causal_mask"],
         "packed_hidden": np.stack(
-            [pack_orion_hidden(entry) for entry in fixture["hidden"]]
+            [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in fixture["hidden"]]
         ),
     }
     previous = fixture["hidden"]
@@ -436,12 +456,12 @@ def _build_valid_layer_arrays(scenario):
         output = previous + np.float32(layer + 1)
         arrays[f"layer_{layer}_output"] = output
         arrays[f"packed_layer_{layer}_output"] = np.stack(
-            [pack_orion_hidden(entry) for entry in output]
+            [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in output]
         )
         previous = output
     arrays["final_norm_output"] = previous / np.float32(2)
     arrays["packed_final_norm_output"] = np.stack(
-        [pack_orion_hidden(entry) for entry in arrays["final_norm_output"]]
+        [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in arrays["final_norm_output"]]
     )
     return arrays
 
@@ -458,7 +478,14 @@ def _build_layer_record(arrays, scenario):
         "position_semantics": "fixed-zero-through-fifteen",
         "mask_semantics": "fixed-full-bucket-causal",
         "batch_size": 2,
-        "sequence_tokens": DECODE_BUCKET,
+        "logical_sequence_tokens": DECODE_BUCKET,
+        "execution_sequence_tokens": ORION_ANE_SEQ,
+        "padding": {
+            "input": "zero",
+            "logical_tokens": "[0,16)",
+            "discard_output_tokens": "[16,32)",
+            "causal_mask": "full-execution-causal",
+        },
         "archive": LAYER_REFERENCE_ARCHIVE,
         "arrays": [_record(name, array) for name, array in arrays.items()],
     }

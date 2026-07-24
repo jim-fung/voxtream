@@ -17,6 +17,7 @@ from voxtream.backends.interface import DEPTH_SPEC
 from voxtream.backends.orion import DECODE_BUCKET, ORION_ROOT
 from voxtream.backends.orion.blobs import (
     BLOB_MANIFEST_NAME,
+    ORION_ANE_SEQ,
     export_depth_blobs,
     validate_depth_blobs,
 )
@@ -34,11 +35,12 @@ from voxtream.utils.provenance import (
 )
 
 
-SCHEMA_VERSION = "voxtream.orion.depth-export/1.2"
+SCHEMA_VERSION = "voxtream.orion.depth-export/1.4"
 LEGACY_SCHEMA_VERSION = "voxtream.orion.depth-export/1.0"
 WEIGHTS_ARCHIVE = "depth_weights.npz"
 REFERENCE_ARCHIVE = "depth_reference.npz"
 LAYER_REFERENCE_ARCHIVE = "depth_layer_reference.npz"
+ANE_REFERENCE_DIR = "ane_references"
 MANIFEST_NAME = "depth_export.manifest.json"
 REFERENCE_ARRAY_NAMES = {
     "hidden",
@@ -148,7 +150,7 @@ def _build_layer_references(model, *, fixture_scenario: str) -> dict[str, np.nda
         "positions": fixture["positions"],
         "causal_mask": fixture["causal_mask"],
         "packed_hidden": np.stack(
-            [pack_orion_hidden(entry) for entry in fixture["hidden"]]
+            [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in fixture["hidden"]]
         ),
     }
     with torch.inference_mode():
@@ -172,14 +174,41 @@ def _build_layer_references(model, *, fixture_scenario: str) -> dict[str, np.nda
             logical_output = current.float().numpy()
             references[f"layer_{layer_index}_output"] = logical_output
             references[f"packed_layer_{layer_index}_output"] = np.stack(
-                [pack_orion_hidden(entry) for entry in logical_output]
+                [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in logical_output]
             )
         final_output = model.dep_former.norm(current).float().numpy()
         references["final_norm_output"] = final_output
         references["packed_final_norm_output"] = np.stack(
-            [pack_orion_hidden(entry) for entry in final_output]
+            [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in final_output]
         )
     return references
+
+
+def _write_ane_references(
+    output_dir: Path, layer_references: Mapping[str, np.ndarray]
+) -> list[dict[str, Any]]:
+    reference_dir = output_dir / ANE_REFERENCE_DIR
+    reference_dir.mkdir()
+    names = [
+        *(f"packed_layer_{layer}_output" for layer in range(DEPTH_SPEC.num_layers)),
+        "packed_final_norm_output",
+    ]
+    records: list[dict[str, Any]] = []
+    for name in names:
+        array = np.asarray(layer_references[name][0], dtype=np.dtype("<f2"))
+        path = reference_dir / f"{name}.batch0.fp16.bin"
+        path.write_bytes(np.ascontiguousarray(array).tobytes())
+        records.append(
+            {
+                "name": name,
+                "batch_index": 0,
+                "path": str(path.relative_to(output_dir)),
+                "dtype": "float16-little-endian",
+                "shape": list(array.shape),
+                "sha256": sha256_file(path),
+            }
+        )
+    return records
 
 
 def export_depth_artifacts(
@@ -243,6 +272,7 @@ def export_depth_artifacts(
         np.savez(staging_dir / WEIGHTS_ARCHIVE, **weight_arrays)
         np.savez(staging_dir / REFERENCE_ARCHIVE, **references)
         np.savez(staging_dir / LAYER_REFERENCE_ARCHIVE, **layer_references)
+        ane_references = _write_ane_references(staging_dir, layer_references)
         blob_manifest_path = export_depth_blobs(weight_arrays, staging_dir)
 
         voxtream_root = Path(__file__).resolve().parents[3]
@@ -270,6 +300,7 @@ def export_depth_artifacts(
                 "hidden_dim": DEPTH_SPEC.hidden_dim,
                 "max_seq_len": DEPTH_SPEC.max_seq_len,
                 "decode_bucket": DECODE_BUCKET,
+                "execution_sequence_tokens": ORION_ANE_SEQ,
                 "source_dtype": "float32",
             },
             "weights": [
@@ -302,13 +333,21 @@ def export_depth_artifacts(
                 "position_semantics": "fixed-zero-through-fifteen",
                 "mask_semantics": "fixed-full-bucket-causal",
                 "batch_size": batch_size,
-                "sequence_tokens": DECODE_BUCKET,
+                "logical_sequence_tokens": DECODE_BUCKET,
+                "execution_sequence_tokens": ORION_ANE_SEQ,
+                "padding": {
+                    "input": "zero",
+                    "logical_tokens": f"[0,{DECODE_BUCKET})",
+                    "discard_output_tokens": f"[{DECODE_BUCKET},{ORION_ANE_SEQ})",
+                    "causal_mask": "full-execution-causal",
+                },
                 "archive": LAYER_REFERENCE_ARCHIVE,
                 "arrays": [
                     _record_array(name, array)
                     for name, array in layer_references.items()
                 ],
             },
+            "ane_references": ane_references,
             "blob_export": {
                 "manifest": BLOB_MANIFEST_NAME,
                 "sha256": sha256_file(blob_manifest_path),
@@ -356,12 +395,14 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
         "decode_bucket": DECODE_BUCKET,
         "source_dtype": "float32",
     }
-    if manifest.get("depth_contract") != expected_contract:
-        raise ValueError("depth export contract is incompatible with Orion bucket 16")
-    _validate_source_records(manifest.get("source"), verify_sources)
+    if schema_version == SCHEMA_VERSION:
+        expected_contract["execution_sequence_tokens"] = ORION_ANE_SEQ
     blob_export = manifest.get("blob_export")
     if schema_version == SCHEMA_VERSION and blob_export is None:
         raise ValueError("depth export lacks required BLOBFILE artifacts")
+    if manifest.get("depth_contract") != expected_contract:
+        raise ValueError("depth export contract is incompatible with Orion bucket 16")
+    _validate_source_records(manifest.get("source"), verify_sources)
     if blob_export is not None:
         if not isinstance(blob_export, dict) or blob_export.get("manifest") != BLOB_MANIFEST_NAME:
             raise ValueError("depth export BLOBFILE declaration is invalid")
@@ -405,6 +446,34 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
                 manifest_path.parent / BLOB_MANIFEST_NAME,
                 source_weights=archives[WEIGHTS_ARCHIVE],
             )
+        if schema_version == SCHEMA_VERSION:
+            ane_references = manifest.get("ane_references")
+            expected_names = {
+                *(f"packed_layer_{layer}_output" for layer in range(DEPTH_SPEC.num_layers)),
+                "packed_final_norm_output",
+            }
+            if not isinstance(ane_references, list) or {
+                record.get("name") for record in ane_references
+                if isinstance(record, dict)
+            } != expected_names:
+                raise ValueError("depth export ANE reference inventory is invalid")
+            for record in ane_references:
+                name = record["name"]
+                expected_array = np.asarray(
+                    archives[LAYER_REFERENCE_ARCHIVE][name][0],
+                    dtype=np.dtype("<f2"),
+                )
+                target = (manifest_path.parent / record.get("path", "")).resolve()
+                if (
+                    manifest_path.parent not in target.parents
+                    or not target.is_file()
+                    or record.get("batch_index") != 0
+                    or record.get("dtype") != "float16-little-endian"
+                    or record.get("shape") != list(expected_array.shape)
+                    or sha256_file(target) != record.get("sha256")
+                    or target.read_bytes() != np.ascontiguousarray(expected_array).tobytes()
+                ):
+                    raise ValueError(f"depth export ANE reference is invalid: {name}")
 
         references = manifest.get("references")
         if not isinstance(references, dict) or references.get("archive") != REFERENCE_ARCHIVE:
@@ -501,6 +570,7 @@ def validate_depth_export_references(
         _assert_reference_close("prefix_output", prefix_output.numpy(), reference["prefix_output"], atol, rtol)
         _assert_reference_close("cached_output", cached_output.numpy(), reference["cached_output"], atol, rtol)
     if manifest.get("schema_version") == SCHEMA_VERSION:
+        _prepare_stateless_layer_replay(model)
         with np.load(manifest_path.parent / LAYER_REFERENCE_ARCHIVE) as reference:
             current = torch.from_numpy(reference["hidden"])
             positions = torch.from_numpy(reference["positions"])
@@ -538,6 +608,11 @@ def _assert_reference_close(
     if not np.allclose(actual, expected, atol=atol, rtol=rtol):
         max_error = float(np.abs(actual - expected).max())
         raise ValueError(f"stored {name} does not reproduce from the checkpoint (max error {max_error})")
+
+
+def _prepare_stateless_layer_replay(model) -> None:
+    """Clear decoder KV state before replaying cache-independent layer goldens."""
+    model.dep_former.reset_caches()
 
 
 def _validate_recorded_array(archive, key: str | None, record: dict[str, Any]) -> None:
@@ -583,7 +658,14 @@ def _validate_layer_references(
         "position_semantics": "fixed-zero-through-fifteen",
         "mask_semantics": "fixed-full-bucket-causal",
         "batch_size": 2,
-        "sequence_tokens": DECODE_BUCKET,
+        "logical_sequence_tokens": DECODE_BUCKET,
+        "execution_sequence_tokens": ORION_ANE_SEQ,
+        "padding": {
+            "input": "zero",
+            "logical_tokens": f"[0,{DECODE_BUCKET})",
+            "discard_output_tokens": f"[{DECODE_BUCKET},{ORION_ANE_SEQ})",
+            "causal_mask": "full-execution-causal",
+        },
         "archive": LAYER_REFERENCE_ARCHIVE,
     }
     if not isinstance(record, dict) or any(
@@ -606,7 +688,7 @@ def _validate_layer_references(
         raise ValueError("depth layer reference archive does not match manifest")
 
     logical_shape = (2, DECODE_BUCKET, DEPTH_SPEC.dim)
-    packed_shape = (2, 1, DEPTH_SPEC.dim, 1, DECODE_BUCKET)
+    packed_shape = (2, 1, DEPTH_SPEC.dim, 1, ORION_ANE_SEQ)
     fixture = generate_orion_layer_fixture(fixture_scenario)
     for name in ("hidden", "positions", "causal_mask"):
         if not np.array_equal(archive[name], fixture[name]):
@@ -615,7 +697,9 @@ def _validate_layer_references(
         raise ValueError("depth layer logical input shape or dtype is invalid")
     if archive["packed_hidden"].shape != packed_shape or archive["packed_hidden"].dtype != np.float16:
         raise ValueError("depth layer packed input shape or dtype is invalid")
-    expected_packed = np.stack([pack_orion_hidden(entry) for entry in archive["hidden"]])
+    expected_packed = np.stack(
+        [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in archive["hidden"]]
+    )
     if not np.array_equal(archive["packed_hidden"], expected_packed):
         raise ValueError("depth layer packed input does not match logical input")
     previous = archive["hidden"]
@@ -634,7 +718,9 @@ def _validate_layer_references(
             raise ValueError(f"depth layer {layer} reference shape or dtype is invalid")
         if not np.array_equal(layer_input, previous):
             raise ValueError(f"depth layer {layer} input does not chain from prior output")
-        expected_packed = np.stack([pack_orion_hidden(entry) for entry in layer_output])
+        expected_packed = np.stack(
+            [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in layer_output]
+        )
         if not np.array_equal(packed_output, expected_packed):
             raise ValueError(f"depth layer {layer} packed output is invalid")
         previous = layer_output
@@ -644,7 +730,9 @@ def _validate_layer_references(
         raise ValueError("depth final normalization reference shape or dtype is invalid")
     if packed_final_output.shape != packed_shape or packed_final_output.dtype != np.float16:
         raise ValueError("depth final normalization packed shape or dtype is invalid")
-    expected_packed = np.stack([pack_orion_hidden(entry) for entry in final_output])
+    expected_packed = np.stack(
+        [pack_orion_hidden(entry, execution_seq=ORION_ANE_SEQ) for entry in final_output]
+    )
     if not np.array_equal(packed_final_output, expected_packed):
         raise ValueError("depth final normalization packed output is invalid")
 

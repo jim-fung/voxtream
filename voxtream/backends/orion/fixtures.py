@@ -90,8 +90,8 @@ def generate_orion_layer_fixture(
     return {"hidden": hidden, "positions": positions, "causal_mask": causal_mask}
 
 
-def pack_orion_hidden(hidden: np.ndarray) -> np.ndarray:
-    """Pack one logical ``[S,D]`` tensor as Orion ``[1,D,1,S]`` FP16."""
+def pack_orion_hidden(hidden: np.ndarray, *, execution_seq: int = DECODE_BUCKET) -> np.ndarray:
+    """Pack logical ``[16,D]`` into zero-padded Orion ``[1,D,1,execution_seq]``."""
     array = np.asarray(hidden)
     if array.shape == (1, DECODE_BUCKET, DEPTH_SPEC.dim):
         array = array[0]
@@ -101,16 +101,22 @@ def pack_orion_hidden(hidden: np.ndarray) -> np.ndarray:
         raise ValueError("Orion hidden input must be float16 or float32")
     if not np.isfinite(array).all():
         raise ValueError("Orion hidden input must be finite")
-    return np.ascontiguousarray(array.astype(np.float16).T[None, :, None, :])
+    if execution_seq < DECODE_BUCKET:
+        raise ValueError("Orion execution sequence must include all logical tokens")
+    packed = np.zeros((1, DEPTH_SPEC.dim, 1, execution_seq), dtype=np.float16)
+    packed[0, :, 0, :DECODE_BUCKET] = array.astype(np.float16).T
+    return packed
 
 
-def unpack_orion_hidden(packed: np.ndarray, *, dtype=np.float32) -> np.ndarray:
-    """Unpack Orion ``[1,D,1,S]`` bytes to one logical ``[S,D]`` tensor."""
+def unpack_orion_hidden(
+    packed: np.ndarray, *, dtype=np.float32, execution_seq: int = DECODE_BUCKET
+) -> np.ndarray:
+    """Unpack and discard padded Orion slots, returning logical ``[16,D]``."""
     array = np.asarray(packed)
-    expected = (1, DEPTH_SPEC.dim, 1, DECODE_BUCKET)
+    expected = (1, DEPTH_SPEC.dim, 1, execution_seq)
     if array.shape != expected or array.dtype != np.float16:
         raise ValueError(f"packed Orion hidden tensor must be float16 {expected}")
-    return np.ascontiguousarray(array[0, :, 0, :].T.astype(dtype))
+    return np.ascontiguousarray(array[0, :, 0, :DECODE_BUCKET].T.astype(dtype))
 
 
 def fixture_tensor_hashes(scenario_id: str, path: Path | str = FIXTURE_PATH) -> dict[str, str]:

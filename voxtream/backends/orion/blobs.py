@@ -15,7 +15,13 @@ from voxtream.backends.interface import DEPTH_SPEC
 from voxtream.utils.provenance import sha256_file
 
 
-BLOB_SCHEMA_VERSION = "voxtream.orion.depth-blobs/1.1"
+BLOB_SCHEMA_VERSION = "voxtream.orion.depth-blobs/1.4"
+# Orion ANE programs execute a padded sequence axis: the private runtime
+# rejects channel counts above 768 when the sequence axis is below 32.
+# Tokens [DEPTH_SPEC.max_seq_len, ORION_ANE_SEQ) are zero padding whose
+# outputs are discarded; every operation is per-token or causally masked,
+# so the first DEPTH_SPEC.max_seq_len tokens are mathematically exact.
+ORION_ANE_SEQ = 32
 BLOB_MANIFEST_NAME = "depth_blobs.manifest.json"
 BLOB_HEADER_SIZE = 128
 MIL_BLOB_OFFSET = 64
@@ -83,26 +89,43 @@ def depth_weight_mappings() -> tuple[DepthWeightMapping, ...]:
 
 def depth_constant_mappings() -> tuple[DepthConstantMapping, ...]:
     head_dim = DEPTH_SPEC.dim // DEPTH_SPEC.num_heads
-    return (
-        DepthConstantMapping(
-            "rope_q",
-            "constants/rope_q.bin",
-            (DEPTH_SPEC.num_heads * head_dim // 2, DEPTH_SPEC.max_seq_len, 2, 2),
-            "llama-3.2-scaled-interleaved-rope-row-matrices",
-        ),
-        DepthConstantMapping(
-            "rope_k",
-            "constants/rope_k.bin",
-            (DEPTH_SPEC.num_kv_heads * head_dim // 2, DEPTH_SPEC.max_seq_len, 2, 2),
-            "llama-3.2-scaled-interleaved-rope-row-matrices",
-        ),
+    kv_dim = DEPTH_SPEC.num_kv_heads * head_dim
+    # Interleaved RoPE is decomposed into elementwise operations the private
+    # compiler accepts: y = x * cos + (perm @ x) * sin, where perm is the
+    # fixed signed pair-swap matrix for one head-width group of channels.
+    mappings: list[DepthConstantMapping] = []
+    for name, width in (("q", DEPTH_SPEC.dim), ("k", kv_dim)):
+        mappings.extend(
+            (
+                DepthConstantMapping(
+                    f"rope_{name}_cos",
+                    f"constants/rope_{name}_cos.bin",
+                    (1, width, 1, ORION_ANE_SEQ),
+                    "llama-3.2-scaled-interleaved-rope-duplicated-cos",
+                ),
+                DepthConstantMapping(
+                    f"rope_{name}_sin",
+                    f"constants/rope_{name}_sin.bin",
+                    (1, width, 1, ORION_ANE_SEQ),
+                    "llama-3.2-scaled-interleaved-rope-duplicated-sin",
+                ),
+                DepthConstantMapping(
+                    f"rope_{name}_perm",
+                    f"constants/rope_{name}_perm.bin",
+                    (width, width, 1, 1),
+                    "signed-interleaved-pair-swap-permutation-conv1x1",
+                ),
+            )
+        )
+    mappings.append(
         DepthConstantMapping(
             "causal_mask",
             "constants/causal_mask.bin",
-            (1, 1, DEPTH_SPEC.max_seq_len, DEPTH_SPEC.max_seq_len),
+            (1, 1, ORION_ANE_SEQ, ORION_ANE_SEQ),
             "additive-causal-mask-zero-or-fp16-min",
-        ),
+        )
     )
+    return tuple(mappings)
 
 
 def _llama3_scaled_inv_freq(half_dim: int) -> np.ndarray:
@@ -120,45 +143,54 @@ def _llama3_scaled_inv_freq(half_dim: int) -> np.ndarray:
 
 
 def generate_depth_constants() -> dict[str, np.ndarray]:
-    """Generate fixed bucket-16 constants shared by export and Orion MIL."""
+    """Generate fixed padded-sequence constants shared by export and Orion MIL."""
     head_dim = DEPTH_SPEC.dim // DEPTH_SPEC.num_heads
     inv_freq = _llama3_scaled_inv_freq(head_dim // 2)
-    angles = np.arange(DEPTH_SPEC.max_seq_len, dtype=np.float32)[:, None] * inv_freq[None, :]
+    angles = np.arange(ORION_ANE_SEQ, dtype=np.float32)[:, None] * inv_freq[None, :]
     cos = np.cos(angles).astype(np.float32)
     sin = np.sin(angles).astype(np.float32)
-    rotations = np.empty((DEPTH_SPEC.max_seq_len, head_dim // 2, 2, 2), dtype=np.float32)
-    rotations[:, :, 0, 0] = cos
-    rotations[:, :, 0, 1] = sin
-    rotations[:, :, 1, 0] = -sin
-    rotations[:, :, 1, 1] = cos
 
-    def for_heads(heads: int) -> np.ndarray:
-        # Graph layout is [head-pair, position, row, column].
-        return np.ascontiguousarray(
-            np.broadcast_to(rotations[None, ...], (heads,) + rotations.shape)
-            .transpose(0, 2, 1, 3, 4)
-            .reshape(heads * head_dim // 2, DEPTH_SPEC.max_seq_len, 2, 2)
-            .astype(np.float16)
-        )
+    def duplicated(heads: int, values: np.ndarray) -> np.ndarray:
+        # [1, heads*head_dim, 1, ORION_ANE_SEQ]: channels 2i and 2i+1 both hold
+        # the pair-i value for the token position.
+        per_head = np.repeat(values.T, 2, axis=0)
+        tiled = np.tile(per_head, (heads, 1))
+        return np.ascontiguousarray(tiled[None, :, None, :].astype(np.float16))
+
+    def permutation(width: int) -> np.ndarray:
+        # [out, in, 1, 1] conv1x1 weight: out[2i] = -x[2i+1], out[2i+1] = +x[2i].
+        perm = np.zeros((width, width), dtype=np.float16)
+        pairs = np.arange(width // 2)
+        perm[2 * pairs, 2 * pairs + 1] = np.float16(-1)
+        perm[2 * pairs + 1, 2 * pairs] = np.float16(1)
+        return np.ascontiguousarray(perm[:, :, None, None])
 
     mask = np.full(
-        (1, 1, DEPTH_SPEC.max_seq_len, DEPTH_SPEC.max_seq_len),
+        (1, 1, ORION_ANE_SEQ, ORION_ANE_SEQ),
         np.finfo(np.float16).min,
         dtype=np.float16,
     )
-    mask[0, 0, np.arange(DEPTH_SPEC.max_seq_len)[:, None], np.arange(DEPTH_SPEC.max_seq_len)[None, :]] = np.where(
-        np.arange(DEPTH_SPEC.max_seq_len)[None, :] <= np.arange(DEPTH_SPEC.max_seq_len)[:, None],
+    mask[0, 0, np.arange(ORION_ANE_SEQ)[:, None], np.arange(ORION_ANE_SEQ)[None, :]] = np.where(
+        np.arange(ORION_ANE_SEQ)[None, :] <= np.arange(ORION_ANE_SEQ)[:, None],
         np.float16(0),
         np.float16(np.finfo(np.float16).min),
     )
     return {
-        "rope_q": for_heads(DEPTH_SPEC.num_heads),
-        "rope_k": for_heads(DEPTH_SPEC.num_kv_heads),
+        "rope_q_cos": duplicated(DEPTH_SPEC.num_heads, cos),
+        "rope_q_sin": duplicated(DEPTH_SPEC.num_heads, sin),
+        "rope_q_perm": permutation(DEPTH_SPEC.dim),
+        "rope_k_cos": duplicated(DEPTH_SPEC.num_kv_heads, cos),
+        "rope_k_sin": duplicated(DEPTH_SPEC.num_kv_heads, sin),
+        "rope_k_perm": permutation(DEPTH_SPEC.num_kv_heads * head_dim),
         "causal_mask": mask,
     }
 
 
 def _array_sha256(array: np.ndarray) -> str:
+    array = np.asarray(array)
+    # BLOBFILE payloads are a little-endian wire format, independent of host.
+    if array.dtype == np.float16:
+        array = array.astype(np.dtype("<f2"), copy=False)
     digest = hashlib.sha256()
     digest.update(array.dtype.str.encode())
     digest.update(json.dumps(list(array.shape), separators=(",", ":")).encode())
@@ -198,7 +230,7 @@ def convert_weight_array(array: np.ndarray, mapping: DepthWeightMapping) -> np.n
 
 
 def write_blob(path: Path | str, array: np.ndarray) -> None:
-    payload = np.ascontiguousarray(array)
+    payload = np.ascontiguousarray(np.asarray(array).astype(np.dtype("<f2"), copy=False))
     if payload.dtype != np.float16 or not np.isfinite(payload).all():
         raise ValueError("BLOBFILE payload must be finite float16")
     path = Path(path)
@@ -295,6 +327,14 @@ def export_depth_blobs(
             "num_heads": DEPTH_SPEC.num_heads,
             "num_kv_heads": DEPTH_SPEC.num_kv_heads,
             "hidden_dim": DEPTH_SPEC.hidden_dim,
+            "logical_sequence_tokens": DEPTH_SPEC.max_seq_len,
+            "execution_sequence_tokens": ORION_ANE_SEQ,
+            "padding": {
+                "input": "zero",
+                "logical_tokens": f"[0,{DEPTH_SPEC.max_seq_len})",
+                "discard_output_tokens": f"[{DEPTH_SPEC.max_seq_len},{ORION_ANE_SEQ})",
+                "causal_mask": "full-execution-causal",
+            },
         },
         "weights": records,
         "constants": constant_records,
@@ -302,12 +342,15 @@ def export_depth_blobs(
     manifest["identity_sha256"] = _manifest_identity(manifest)
     path = output_dir / BLOB_MANIFEST_NAME
     path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    validate_depth_blobs(path)
+    validate_depth_blobs(path, verify_constant_regeneration=True)
     return path
 
 
 def validate_depth_blobs(
-    path: Path | str, *, source_weights: Mapping[str, np.ndarray] | None = None
+    path: Path | str,
+    *,
+    source_weights: Mapping[str, np.ndarray] | None = None,
+    verify_constant_regeneration: bool = False,
 ) -> None:
     manifest_path = Path(path).resolve()
     manifest = json.loads(manifest_path.read_text())
@@ -321,6 +364,14 @@ def validate_depth_blobs(
         "num_heads": DEPTH_SPEC.num_heads,
         "num_kv_heads": DEPTH_SPEC.num_kv_heads,
         "hidden_dim": DEPTH_SPEC.hidden_dim,
+        "logical_sequence_tokens": DEPTH_SPEC.max_seq_len,
+        "execution_sequence_tokens": ORION_ANE_SEQ,
+        "padding": {
+            "input": "zero",
+            "logical_tokens": f"[0,{DEPTH_SPEC.max_seq_len})",
+            "discard_output_tokens": f"[{DEPTH_SPEC.max_seq_len},{ORION_ANE_SEQ})",
+            "causal_mask": "full-execution-causal",
+        },
     }
     if manifest.get("depth_contract") != expected_contract:
         raise ValueError("depth BLOBFILE contract is incompatible")
@@ -389,7 +440,7 @@ def validate_depth_blobs(
     constants = manifest.get("constants")
     if not isinstance(constants, list) or len(constants) != len(constant_mappings):
         raise ValueError("depth BLOBFILE manifest has an incomplete constant inventory")
-    generated = generate_depth_constants()
+    generated = generate_depth_constants() if verify_constant_regeneration else None
     seen_constants: set[str] = set()
     for record in constants:
         if not isinstance(record, dict) or record.get("name") not in constant_mappings:
@@ -398,7 +449,7 @@ def validate_depth_blobs(
         if mapping.name in seen_constants:
             raise ValueError("depth BLOBFILE manifest contains duplicate constants")
         seen_constants.add(mapping.name)
-        expected_array = generated[mapping.name]
+        expected_array = generated[mapping.name] if generated is not None else None
         expected = {
             "target_path": mapping.blob_path,
             "target_shape": list(mapping.target_shape),
@@ -406,20 +457,23 @@ def validate_depth_blobs(
             "semantics": mapping.semantics,
             "header_version": 1,
             "header_bytes": BLOB_HEADER_SIZE,
-            "payload_bytes": expected_array.nbytes,
+            "payload_bytes": int(np.prod(mapping.target_shape)) * np.dtype(np.float16).itemsize,
             "data_offset": BLOB_HEADER_SIZE,
             "mil_offset": MIL_BLOB_OFFSET,
-            "tensor_sha256": _array_sha256(expected_array),
         }
         if any(record.get(key) != value for key, value in expected.items()):
             raise ValueError(f"depth BLOBFILE constant metadata mismatch: {mapping.name}")
+        if not isinstance(record.get("tensor_sha256"), str) or len(record["tensor_sha256"]) != 64:
+            raise ValueError(f"depth BLOBFILE constant identity is invalid: {mapping.name}")
         target = (manifest_path.parent / mapping.blob_path).resolve()
         if manifest_path.parent not in target.parents or not target.is_file():
             raise ValueError(f"depth BLOBFILE constant path is unavailable: {mapping.blob_path}")
         if sha256_file(target) != record.get("sha256"):
             raise ValueError(f"depth BLOBFILE constant hash mismatch: {mapping.name}")
         payload = read_blob(target, mapping.target_shape)
-        if not np.array_equal(payload, expected_array):
+        if _array_sha256(payload) != record["tensor_sha256"]:
             raise ValueError(f"depth BLOBFILE constant payload mismatch: {mapping.name}")
+        if expected_array is not None and not np.array_equal(payload, expected_array):
+            raise ValueError(f"depth BLOBFILE constant regeneration mismatch: {mapping.name}")
     if seen_constants != set(constant_mappings):
         raise ValueError("depth BLOBFILE manifest has an incomplete constant inventory")
