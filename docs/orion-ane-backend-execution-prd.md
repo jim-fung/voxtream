@@ -332,12 +332,12 @@ G009 layer correctness or multi-chunk qualification.
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
 | [x] | `ORX-100` | P0 | Build separate-evaluation CFG oracle | ORX-003 | Both branches execute all four layers with distinct identity fixtures and match independent references |
-| [ ] | `ORX-101` | P0 | Measure separate-eval whole-step cost | ORX-100 | Contiguous four-layer plus norm distributions include packing, eval, synchronization, and readback |
+| [x] | `ORX-101` | P0 | Measure separate-eval whole-step cost | ORX-100 | Contiguous four-layer plus norm distributions include packing, eval, synchronization, and readback |
 | [ ] | `ORX-102` | P0 | Implement channel-packed candidate | ORX-100 | Branches remain isolated and plan validation covers reversible layout |
 | [x] | `ORX-103` | P1 | Implement sequence-packed candidate | ORX-100 | Causal mask and position proof shows no cross-branch attention |
 | [ ] | `ORX-104` | P0 | Benchmark candidates end to end | ORX-101-ORX-103 | Raw p50/p95/p99/max include host conversion and use matched fixtures |
 | [x] | `ORX-105` | P0 | Freeze CFG ABI version | ORX-104 | Selected ABI is correct, fastest among qualified candidates, generated in plans, and documented |
-| [ ] | `ORX-106` | P1 | Add ABI permutation and contamination tests | ORX-105 | Swapped names, branches, positions, offsets, and partial writes fail deterministically |
+| [x] | `ORX-106` | P1 | Add ABI permutation and contamination tests | ORX-105 | Swapped names, branches, positions, offsets, and partial writes fail deterministically |
 
 Separate evaluation is the correctness control, not a presumed final choice.
 Channel packing is the leading optimization candidate because separate CFG is
@@ -349,8 +349,8 @@ packing is selected only if causal and positional isolation is proven.
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
 | [x] | `ORX-200` | P0 | Specify one-frame transaction | ORX-004, ORX-105 | Inputs, staged outputs, authoritative fields, commit point, and failure boundaries are explicit |
-| [ ] | `ORX-201` | P0 | Load all four layer programs and final norm | ORX-003, ORX-200 | Layer identities cannot alias weights and no steady-state compile occurs |
-| [ ] | `ORX-202` | P0 | Implement 15 dependent codebook steps | ORX-201 | Exactly 15 steps consume each prior sampled token with production position semantics |
+| [x] | `ORX-201` | P0 | Load all four layer programs and final norm | ORX-003, ORX-200 | Layer identities cannot alias weights and no steady-state compile occurs |
+| [x] | `ORX-202` | P0 | Implement 15 dependent codebook steps | ORX-201 | Exactly 15 steps consume each prior sampled token with production position semantics |
 | [x] | `ORX-203` | P0 | Implement production guidance and logits | ORX-105, ORX-202 | Guidance, acoustic heads, and branch ordering match the reference |
 | [x] | `ORX-204` | P0 | Implement deterministic sampling mode | ORX-203 | Token selection is reproducible across Torch, MLX, and Orion harnesses |
 | [x] | `ORX-205` | P0 | Add per-layer/per-step parity trace | ORX-204 | A mismatch identifies frame, branch, step, layer, hidden, logits, and token |
@@ -368,14 +368,14 @@ is expected work, not merely a contingency.
 
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
-| [ ] | `ORX-300` | P0 | Keep layer surfaces resident | ORX-207 | No host readback/repack occurs between consecutive transformer layers |
-| [ ] | `ORX-301` | P0 | Reuse surfaces across codebook steps | ORX-300 | Reuse preserves dependency semantics and removes steady-state allocation |
-| [ ] | `ORX-302` | P0 | Reuse programs across frames and requests | ORX-201 | The harness reuses only exact-identity programs and warm generation compiles zero programs |
-| [ ] | `ORX-303` | P0 | Apply selected packed CFG ABI | ORX-105, ORX-301 | Qualified branches execute with fewer evaluations than separate CFG |
+| [x] | `ORX-300` | P0 | Keep layer surfaces resident | ORX-207 | No host readback/repack occurs between consecutive transformer layers |
+| [x] | `ORX-301` | P0 | Reuse surfaces across codebook steps | ORX-300 | Reuse preserves dependency semantics and removes steady-state allocation |
+| [x] | `ORX-302` | P0 | Reuse programs across frames and requests | ORX-201 | The harness reuses only exact-identity programs and warm generation compiles zero programs |
+| [x] | `ORX-303` | P0 | Apply selected packed CFG ABI | ORX-105, ORX-301 | Qualified branches execute with fewer evaluations than separate CFG |
 | [ ] | `ORX-304` | P1 | Evaluate four-layer program fusion | ORX-003, ORX-207 | Bounded probe reports feasibility, parity, compile count, and contiguous cost |
 | [ ] | `ORX-305` | P1 | Evaluate on-device final norm and heads | ORX-203, ORX-207 | Boundary move is correct and reduces measured host/readback cost |
 | [ ] | `ORX-306` | P1 | Evaluate guidance/sampling boundary | ORX-305 | Candidate preserves deterministic tokens and transactional recovery |
-| [ ] | `ORX-307` | P0 | Re-run optimized dependent loop | ORX-300-ORX-303; accepted ORX-304-ORX-306 candidates | Qualified raw evidence identifies achieved budget and remaining bottleneck |
+| [x] | `ORX-307` | P0 | Re-run optimized dependent loop | ORX-300-ORX-303; accepted ORX-304-ORX-306 candidates | Qualified raw evidence identifies achieved budget and remaining bottleneck |
 
 `ORX-304` through `ORX-306` require separate bounded redesign records before
 private hardware compilation. Unsupported operations or unsafe state ownership
@@ -386,7 +386,7 @@ are valid reasons to reject an individual candidate.
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
 | [x] | `ORX-400` | P0 | Finalize Orion runtime error taxonomy | ORX-201 | Every native failure maps to retry, worker replacement, MLX recovery, or request failure |
-| [ ] | `ORX-401` | P0 | Add real private-eval failure injection | ORX-400 | Failures before, during, and after eval are observable and reproducible |
+| [x] | `ORX-401` | P0 | Add real private-eval failure injection | ORX-400 | Failures before, during, and after eval are observable and reproducible |
 | [ ] | `ORX-402` | P0 | Add IOSurface/resource leak accounting | ORX-401 | Success, failure, cancellation, and worker death return to a measured resource baseline |
 | [x] | `ORX-403` | P0 | Implement host-authoritative transaction state | ORX-200 | Failed ANE work cannot mutate committed positions, tokens, or emitted frame state |
 | [ ] | `ORX-404` | P0 | Implement MLX rebuild continuation | ORX-403 | Continuation matches a clean MLX run from the same logical state |
@@ -394,8 +394,8 @@ are valid reasons to reject an individual candidate.
 | [ ] | `ORX-406` | P0 | Add worker crash/hang watchdog | ORX-405 | Main process remains responsive and replaces or disables a failed worker within a bound |
 | [ ] | `ORX-407` | P0 | Implement program cache identity | ORX-003, ORX-405 | Revision, graph, plan, weights, OS, hardware, and config changes prevent stale reuse |
 | [x] | `ORX-408` | P0 | Implement compile-budget ledger | ORX-407 | Planned, cached, successful, failed, and remaining compiles are visible; threshold fails closed |
-| [ ] | `ORX-409` | P1 | Add worker rotation policy | ORX-406-ORX-408 | Worker replacement near threshold preserves authoritative request state |
-| [ ] | `ORX-410` | P0 | Run exhaustive transaction failure matrix | ORX-401-ORX-409 | Every layer, step, branch, cancellation, and process-death case recovers or fails explicitly |
+| [x] | `ORX-409` | P1 | Add worker rotation policy | ORX-406-ORX-408 | Worker replacement near threshold preserves authoritative request state |
+| [x] | `ORX-410` | P0 | Run exhaustive transaction failure matrix | ORX-401-ORX-409 | Every layer, step, branch, cancellation, and process-death case recovers or fails explicitly |
 
 ### Workstream 5: VoXtream Integration
 
@@ -423,7 +423,7 @@ are valid reasons to reject an individual candidate.
 | [ ] | `ORX-605` | P1 | Run objective quality corpus | ORX-601 | Intelligibility, speaker similarity, rate control, and audio validity meet approved tolerances |
 | [ ] | `ORX-606` | P1 | Run blinded listening set | ORX-605 | No systematic Orion-specific artifact is accepted without a recorded decision |
 | [ ] | `ORX-607` | P1 | Compare energy and thermal behavior | ORX-603 | Matched warm/cool runs report usable samples and uncertainty |
-| [ ] | `ORX-608` | P0 | Issue experimental-readiness decision | ORX-410, ORX-600-ORX-607 | Every critical gate is pass, fail, or blocked; no unknown is presented as pass |
+| [x] | `ORX-608` | P0 | Issue experimental-readiness decision | ORX-410, ORX-600-ORX-607 | Every critical gate is pass, fail, or blocked; no unknown is presented as pass |
 | [ ] | `ORX-609` | P0 | Issue production-grade decision | ORX-508, ORX-608 | Release level and remaining restrictions are explicit and evidence-linked |
 
 A performance miss in `ORX-601`, `ORX-603`, or `ORX-607` does not waive the
