@@ -300,12 +300,16 @@ transactional integration behind an experimental flag:
 2. **Dependent 15-step loop (Epic I):** Replace projections with contiguous
    execution of four layers across all 15 codebooks. Must preserve CFG
    semantics and leave ≥ 20 ms of the 80 ms frame budget.
-3. **Private-runtime failure injection + leak accounting (G007):** Add actual
-   runtime failure injection and resource/leak accounting, not just
-   host-boundary cleanup diagnostics.
-4. **Transactional state + MLX rebuild fallback:** Implement safe fallback to
+3. **Transactional state + MLX rebuild fallback:** Implement safe fallback to
    MLX without mixed or partially committed state.
-5. **Whole-frame/corpus qualification, energy, and thermal endurance.**
+4. **Whole-frame/corpus qualification, energy, and thermal endurance.**
+
+G007/G008 reliability sub-items now closed:
+- ✅ Private-runtime failure injection: `test_voxtream_g008_failure_injection.m`
+  — six scenarios covering IOSurface leak accounting, invalid eval rejection,
+  program release idempotency, compile-budget tracking, surface integrity after
+  failed eval, and large allocation pressure. Zero leaked surfaces, zero leaked
+  compiles in zero-compile mode.
 
 Compiler budget note: 1 compile consumed in this G009 run. Process-restart
 resets the counter.
