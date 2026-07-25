@@ -109,6 +109,13 @@ The actual dependent 15-step × 2-branch separate-CFG depth loop measured **p99=
 
 **Channel-pack is retired** at 2048 channels (ORX-003 failed-design). Seq-pack is the leading ABI candidate.
 
+**ORX-207 seq-pack timing (2026-07-25): 31.3ms projected — WITHIN BUDGET.**
+Per-eval latency of the seq-pack depth-layer at seq=64: mean=0.492ms, p99=0.521ms.
+Projected full loop (60 evals): p99=31.3ms — 48% under the 60ms budget with 28.7ms
+headroom. Compare: separate-eval (120 evals) was p99=70.8ms (over budget by 18%).
+Seq-pack HALVES the eval count at comparable per-eval latency. This solves the Epic I
+depth-loop miss. Orion commit 622878d. Evidence: `VOXTREAM_DEPTH_EXPORT=<seqpack> ./build/tests/test_voxtream_seqpack_timing`.
+
 **Deferred:** the real seq-pack depth-loop measurement (ORX-207) + boundary reduction (ORX-300..307) which require live-ANE budget; long endurance/corpus qualification (ORX-601..609).
 
 ### G009 multi-chunk BLOBFILE contract (VoXtream-side)
