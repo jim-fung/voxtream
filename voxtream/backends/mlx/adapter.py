@@ -10,6 +10,10 @@ codebook-cache semantics. Audio codec decode is handled separately by
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from voxtream.backends.orion.adapter import DepthOverrideResult
 
 import mlx.core as mx
 import numpy as np
@@ -176,6 +180,10 @@ class MLXModelAdapter:
         )
         self.sink = _TemporalSink(self.audio_window_size)
         self._batch_arange_cache: tuple[int, torch.device, torch.Tensor] | None = None
+        # Telemetry stashed by an optional depth_override closure (ORX-502).
+        # Stays None on the default MLX path; set when the Orion depth adapter
+        # drives the depth loop and reports per-frame placement back to itself.
+        self._last_depth_override_telemetry = None
 
     def reset_caches(self) -> None:
         self.bundle.reset()
@@ -258,7 +266,23 @@ class MLXModelAdapter:
         target_spk_rate_cnt: torch.Tensor,
         global_pos: int | None = None,
         capture=None,
+        depth_override: Callable[
+            ["MLXModelAdapter", mx.array, mx.array, mx.array],
+            "DepthOverrideResult",
+        ]
+        | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run one phone + temporal + depth frame.
+
+        When ``depth_override`` is None (the default) the in-process MLX depth
+        loop runs unchanged. When a callable is supplied (ORX-502 Orion depth
+        adapter), it replaces the depth loop: it receives ``(self, current,
+        c0_sample, dep_token_positions)`` and returns a
+        :class:`~voxtream.backends.orion.adapter.DepthOverrideResult` carrying
+        the 15 sampled depth tokens and the override's telemetry. The caller
+        (phone + temporal + c0 sampling) is identical on both paths, so an
+        override is a drop-in replacement for the depth loop only.
+        """
         local_pos, mask = self.sink.context(
             positions=input_pos,
             phone=phone_emb,
@@ -297,6 +321,38 @@ class MLXModelAdapter:
         current = mx.concatenate([last_hidden[:, None, :], c0_embed], axis=1)
 
         self.bundle.dep_former.reset()
+
+        if depth_override is not None:
+            # ORX-502: an external backend (Orion) owns the depth loop. The
+            # hook receives the pre-depth ``current`` ([2, 2, 1024] cond/uncond)
+            # and returns a DepthOverrideResult carrying the 15 sampled depth
+            # tokens (as an mlx array [2, 15]) and override telemetry.
+            #
+            # If the override returns ``depth_tokens=None`` it is signaling
+            # that Orion could not serve the frame (eval failure, missing
+            # export dir, etc.) and the MLX depth loop should run instead —
+            # the ORX-404 continuation. We simply fall through to the normal
+            # MLX depth loop below, which reads from the same ``current`` the
+            # override received. This guarantees the fallback is byte-identical
+            # to a clean MLX run (zero loop duplication).
+            result = depth_override(
+                self,
+                current,
+                _to_mx(c0_sample),
+                mx.arange(0, 2)[None, :],  # placeholder positions
+            )
+            # Always surface the override's telemetry (success or fallback).
+            self._last_depth_override_telemetry = result.telemetry
+            if result.depth_tokens is not None:
+                frame = _to_torch(
+                    mx.concatenate([_to_mx(c0_sample), result.depth_tokens], axis=1),
+                    device=self.device,
+                    dtype=torch.long,
+                )
+                return frame, pred_shift, cur_spk_rate_cnt
+            # depth_tokens is None: override signaled fallback; fall through to
+            # the MLX depth loop below, which runs from the same ``current``.
+
         cfg_ac = config.cfg_ac_gamma
         depth_step = 0
         depth_samples: list[mx.array] = []

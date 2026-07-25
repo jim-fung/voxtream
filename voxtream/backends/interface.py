@@ -37,6 +37,50 @@ class DecoderBackend(Protocol):
     def decode(self, hidden, positions=None, attention_mask=None, use_cache=True): ...
 
 
+class DepthBackend(Protocol):
+    """Backend-neutral depth-frame transaction (ORX-500).
+
+    A depth backend produces the 15 dependent acoustic codebook tokens for one
+    audio frame from the logical frame inputs. The contract is deliberately
+    free of IOSurface / private-runtime types so MLX, Torch, and the Orion
+    adapter all satisfy it: the generator crosses the backend boundary at most
+    once per frame in each direction.
+
+    Implementations MUST be transactional (PRD §5.3, ORX-403): a failed frame
+    cannot emit audio or advance committed positions. The Orion adapter
+    composes :class:`OrionRunner` + :class:`DepthFrameTransaction` +
+    :class:`MlxRebuildContinuation` to enforce this; MLX is inherently
+    transactional because each frame is a clean forward pass.
+
+    Inputs (logical, host-owned):
+        last_hidden  — post-speaker-projection hidden ``(B, dim)`` (B=2 for CFG)
+        c0_sample    — the semantic token seeding the depth loop
+        positions    — depth-step position counter for the KV cache
+        cfg_ac_gamma — the acoustic CFG scale in effect
+
+    Outputs:
+        tokens       — the 15 acoustic tokens ``(c1..c15)``, committed
+        placement    — which backend actually served the frame (telemetry)
+    """
+
+    def generate_depth_frame(
+        self,
+        *,
+        last_hidden,
+        c0_sample: int,
+        positions: int,
+        cfg_ac_gamma: float,
+    ):
+        """Return ``(tokens, placement)`` for one depth frame.
+
+        ``tokens`` is a 15-element sequence of committed acoustic codebook
+        tokens. ``placement`` reports which backend served the frame
+        (e.g. ``"orion"`` or ``"mlx-fallback"``) so the generator can surface
+        fallback telemetry honestly (ORX-504).
+        """
+        ...
+
+
 PHONE_SPEC = TransformerSpec(
     name="phone_former",
     num_layers=6,
