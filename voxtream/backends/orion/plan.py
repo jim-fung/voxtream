@@ -142,13 +142,19 @@ def validate_plan(plan: OrionLayerPlan) -> None:
 
 
 def _check_chunk_offsets_non_overlapping(bindings: list[OrionBinding]) -> None:
-    """Ensure aggregate chunk offsets within the same blob_path don't overlap."""
+    """Ensure aggregate chunk offsets within the same blob_path don't overlap.
+
+    Each chunk occupies [offset, offset + CHUNK_HEADER_SIZE + payload_bytes)
+    in the physical file: a 64-byte per-chunk header followed by the payload.
+    """
+    from voxtream.backends.orion.blobs import _CHUNK_HEADER_SIZE
+
     by_blob: dict[str, list[OrionBinding]] = {}
     for b in bindings:
         by_blob.setdefault(b.blob_path, []).append(b)
     for blob_path, group in by_blob.items():
         intervals = sorted(
-            ((b.chunk_offset, b.chunk_offset + b.chunk_payload_bytes, b.name) for b in group),
+            ((b.chunk_offset, b.chunk_offset + _CHUNK_HEADER_SIZE + b.chunk_payload_bytes, b.name) for b in group),
             key=lambda x: x[0],
         )
         for i in range(1, len(intervals)):

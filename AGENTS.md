@@ -85,10 +85,14 @@ The Orion direct-ANE runtime lives at `/Users/dekal/tooling/Orion` and is fully 
 
 The production-path multi-chunk format is in `voxtream/backends/orion/blobs.py`:
 - Schema `voxtream.orion.depth-blobs/1.5` (1.4 back-compatible for single-tensor files).
-- `write_multi_chunk_blob()` / `read_multi_chunk_blob()` — pack N fp16 tensors into one physical BLOBFILE with contiguous payloads and per-chunk offsets.
-- `validate_aggregate_blob()` — re-reads, re-hashes, checks contiguity (no gaps/overlaps), payload hash, tensor hash, file-level hash.
+- Aggregate schema `voxtream.orion.aggregate-blobs/1.1`.
+- `write_multi_chunk_blob()` / `read_multi_chunk_blob()` — pack N fp16 tensors into one physical BLOBFILE with **inline 64-byte per-chunk headers** before each payload. The manifest `offset` field points to the chunk-header position (the MIL `blob_offset`); tensor data is at `offset + 64`. This is required because the Orion compiler reads payload data at `blob_offset + 64`.
+- Physical layout: `[BLOB_HEADER(128)][chunk_0_hdr(64)][chunk_0_payload][chunk_1_hdr(64)][chunk_1_payload]...` with 64-byte alignment between chunks.
+- `validate_aggregate_blob()` — re-reads, re-hashes, checks non-overlapping chunk spans (header + payload), chunk-header magic, payload hash, tensor hash, file-level hash.
 - `export_aggregate_depth_blobs()` — produces `layer{N}_aggregate.blob` + manifest section with per-chunk `source_key`, `offset`, `chunk_sha256`, `tensor_sha256`.
-- `voxtream/backends/orion/plan.py` `OrionBinding` carries `blob_source`/`blob_path`/`chunk_offset`/`chunk_payload_bytes`; `validate_plan` enforces no source-mixing, offset ≥128, non-overlapping.
+- `export_aggregate_depth_blobs()` is wired into `export_depth_artifacts()` in `export.py`, producing `aggregate_blob_export` manifest section.
+- `voxtream/backends/orion/plan.py` `OrionBinding` carries `blob_source`/`blob_path`/`chunk_offset`/`chunk_payload_bytes`; `validate_plan` enforces no source-mixing, offset ≥128, non-overlapping (accounting for the 64-byte chunk header in each span).
+- **G009 QUALIFIED** (2026-07-25): v16 export consumed through `orion_binding_plan_generate_with_identity` → `validate_finalized` → `orion_compile_mil_with_plan`. Parity max_abs=0.015625, rel_l2=0.000421, p99=0.543ms, projected depth=16.3ms < 60ms. VXANE-G008 signed: PROCEED to Epic H (CFG) and Epic I (depth loop).
 
 ### Benchmark infrastructure changes (this session)
 

@@ -185,3 +185,109 @@ aggregate format is diagnostic-only (raw MIL, legacy compile, no binding
 plan). Production adoption requires a multi-chunk BLOBFILE contract in the
 exporter, plan schema, validator, and runtime, plus private-runtime failure
 injection and leak accounting, before a signed G008 decision.
+
+## G009: Production-Path Multi-Chunk BLOBFILE Contract — QUALIFIED (2026-07-25)
+
+G009 closes the gap between the diagnostic aggregate-layer probe and the
+production path. The multi-chunk BLOBFILE contract is now implemented in the
+exporter, binding-plan schema, validator, and runtime, and the aggregate
+complete-layer-0 graph compiles through the normal plan-verified path.
+
+### Critical Format Fix
+
+The initial G009 implementation had a latent format mismatch between the
+VoXtream exporter and the Orion compiler. The exporter's
+`write_multi_chunk_blob()` wrote contiguous payloads with no inline headers,
+but the Orion compiler reads tensor data at `blob_offset + 64`, expecting a
+64-byte per-chunk header before each payload. This would have produced wrong
+hashes and garbage data on the plan-verified path.
+
+The fix inserts a 64-byte chunk header before each payload with 64-byte
+alignment. The manifest `offset` field now records the chunk-header position
+(the MIL `blob_offset`). Schema bumped from `aggregate-blobs/1.0` to `1.1`.
+Physical layout:
+
+```
+[BLOB_HEADER (128 bytes)]
+[chunk_0_header (64 bytes)][chunk_0_payload]
+[chunk_1_header (64 bytes)][chunk_1_payload]
+...
+```
+
+This was caught by wiring the real export artifact through the plan-verified
+compile path — the manual-reconstruction test had masked the incompatibility.
+
+### Evidence (v16 export, clean-revision, M5 Pro)
+
+Export: `benchmarks/orion-depth-export-v16/` — schema
+`voxtream.orion.depth-export/1.5`, aggregate-blob schema `1.1`.
+- VoXtream: `f1d77dc` (working tree has the G009 format fix, uncommitted)
+- Orion: `98a7933` (working tree has the rewritten test, uncommitted)
+- Aggregate BLOBFILE sha256: `809c45b6faa96e1c7ef97217f63a33a0e4b7587cf1826442f5a6678a6ad8d7c1`
+
+The export was produced by `export_depth_artifacts()` which now calls
+`export_aggregate_depth_blobs()` to generate `weights/layer0_aggregate.blob`
+(57.97 MB, 16 chunks: 9 weights + 7 constants) and
+`weights/layer0_aggregate.manifest.json`.
+
+The test (`Orion/tests/test_voxtream_aggregate_plan_verified.m`) reads the
+manifest JSON and the physical BLOBFILE directly from the export directory —
+no manual reconstruction. The graph's blob refs are rewritten to the aggregate
+file with offsets from the manifest.
+
+### Plan-Verified Compile Result
+
+| Gate | Value | Threshold | Result |
+|---|---:|---:|---|
+| ANE compiles consumed | 1 | ≤ 90/process | Pass |
+| Plan cached | yes | — | Pass |
+| max_abs (batch0, tokens [0,16)) | 0.015625 | ≤ 0.03 | Pass |
+| relative_l2 (batch0, tokens [0,16)) | 0.000421 | ≤ 0.005 | Pass |
+| Contiguous p50 | 0.504 ms | — | — |
+| Contiguous p99 | 0.543 ms | — | — |
+| Projected separate-CFG depth (p99×15×2) | 16.3 ms | < 60 ms | Pass (3.7× margin) |
+
+Parity and timing are identical to the diagnostic bypass path — the
+production plan-verified path produces the same numerical result.
+
+## VXANE-G008: SIGNED CONTINUATION DECISION
+
+**Status: PROCEED to CFG resolution (Epic H) and the dependent 15-step depth
+loop (Epic I).**
+
+The aggregate complete-layer architecture is qualified through the production
+path:
+
+1. ✅ Multi-chunk BLOBFILE contract implemented in exporter (`blobs.py`),
+   binding-plan validator (`plan.py`), and Orion runtime
+   (`compiler/binding_plan.c`, `core/ane_runtime.m`).
+2. ✅ Genuine schema-1.5 export consumed through
+   `orion_binding_plan_generate_with_identity` →
+   `orion_binding_plan_validate_finalized` →
+   `orion_compile_mil_with_plan` — no legacy raw-MIL bypass.
+3. ✅ Plan-verified compile succeeded with 1 ANE compile (plan cached).
+4. ✅ Parity within gate (max_abs 0.015625, rel_l2 0.000421).
+5. ✅ Projected separate-CFG depth latency 16.3 ms, well inside the 60 ms
+   budget.
+
+### Remaining gates before production integration
+
+The following are explicitly NOT yet closed and must be completed before
+transactional integration behind an experimental flag:
+
+1. **CFG representation (Epic H):** Benchmark channel-pack, sequence-pack, and
+   separate-evaluation. Prefer separate evaluation as the initial frozen ABI
+   (measured dependent loop must remain below 60 ms). Only select packing if
+   demonstrably correct and materially better.
+2. **Dependent 15-step loop (Epic I):** Replace projections with contiguous
+   execution of four layers across all 15 codebooks. Must preserve CFG
+   semantics and leave ≥ 20 ms of the 80 ms frame budget.
+3. **Private-runtime failure injection + leak accounting (G007):** Add actual
+   runtime failure injection and resource/leak accounting, not just
+   host-boundary cleanup diagnostics.
+4. **Transactional state + MLX rebuild fallback:** Implement safe fallback to
+   MLX without mixed or partially committed state.
+5. **Whole-frame/corpus qualification, energy, and thermal endurance.**
+
+Compiler budget note: 1 compile consumed in this G009 run. Process-restart
+resets the counter.

@@ -314,6 +314,8 @@ def test_conversion_rejects_wrong_shape_and_nonfinite_values():
 # ---------------------------------------------------------------------------
 
 from voxtream.backends.orion.blobs import (  # noqa: E402
+    _CHUNK_HEADER_SIZE,
+    _align64,
     MultiChunkEntry,
     MultiChunkManifest,
     MultiChunkRecord,
@@ -353,12 +355,19 @@ class TestMultiChunkBlob:
 
         assert manifest.layer == 0
         assert len(manifest.chunks) == 3
-        # Chunks must be contiguous starting at BLOB_HEADER_SIZE.
+        # Each chunk is preceded by a 64-byte per-chunk header; the manifest
+        # offset records the chunk-header position (the MIL blob_offset) and
+        # payload data lives at offset + 64.  Chunk headers are 64-byte
+        # aligned, so alignment padding may appear between chunks.
         expected_offset = BLOB_HEADER_SIZE
+        total_payload = 0
         for chunk in manifest.chunks:
             assert chunk.offset == expected_offset
-            expected_offset += chunk.payload_bytes
-        assert manifest.total_payload_bytes == expected_offset - BLOB_HEADER_SIZE
+            expected_offset = _align64(
+                chunk.offset + _CHUNK_HEADER_SIZE + chunk.payload_bytes
+            )
+            total_payload += chunk.payload_bytes
+        assert manifest.total_payload_bytes == total_payload
 
         # Read back and verify tensor equality.
         read_back = read_multi_chunk_blob(blob_path, manifest)
@@ -372,10 +381,10 @@ class TestMultiChunkBlob:
         blob_path = tmp_path / "aggregate.blob"
         manifest = write_multi_chunk_blob(blob_path, entries, layer=0)
 
-        # Corrupt one byte in chunk 1's payload.
+        # Corrupt one byte in chunk 1's payload (past the per-chunk header).
         data = bytearray(blob_path.read_bytes())
         chunk1 = manifest.chunks[1]
-        data[chunk1.offset] ^= 0xFF
+        data[chunk1.offset + _CHUNK_HEADER_SIZE] ^= 0xFF
         blob_path.write_bytes(data)
 
         with pytest.raises(ValueError, match="payload hash mismatch"):
@@ -387,7 +396,8 @@ class TestMultiChunkBlob:
         blob_path = tmp_path / "aggregate.blob"
         manifest = write_multi_chunk_blob(blob_path, entries, layer=0)
 
-        # Tamper: make chunk 1's offset overlap chunk 0.
+        # Tamper: make chunk 1's offset overlap chunk 0's span
+        # [offset, offset + 64 + payload_bytes).
         bad_section = manifest.to_dict()
         bad_section["chunks"][1]["offset"] = bad_section["chunks"][0]["offset"] + 4
         with pytest.raises(ValueError, match="overlaps"):
@@ -399,9 +409,12 @@ class TestMultiChunkBlob:
         blob_path = tmp_path / "aggregate.blob"
         manifest = write_multi_chunk_blob(blob_path, entries, layer=0)
 
-        # Tamper: insert a gap by shifting chunk 1's offset forward.
+        # Tamper: insert a gap by shifting chunk 1's offset past chunk 0's
+        # full span [offset, offset + 64 + payload_bytes).
         bad_section = manifest.to_dict()
-        bad_section["chunks"][1]["offset"] += 16
+        chunk0 = bad_section["chunks"][0]
+        span_end = chunk0["offset"] + _CHUNK_HEADER_SIZE + chunk0["payload_bytes"]
+        bad_section["chunks"][1]["offset"] = span_end + 64
         with pytest.raises(ValueError, match="gap"):
             validate_aggregate_blob(blob_path, bad_section)
 
@@ -488,7 +501,7 @@ class TestAggregatePlanValidation:
                              packed_prefix_elements=DECODE_BUCKET,
                              blob_source="aggregate",
                              blob_path="weights/layer0.blob",
-                             chunk_offset=128 + 2097152,
+                             chunk_offset=128 + _CHUNK_HEADER_SIZE + 2097152,
                              chunk_payload_bytes=2097152),
             ),
         )

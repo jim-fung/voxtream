@@ -18,6 +18,7 @@ from voxtream.backends.orion import DECODE_BUCKET, ORION_ROOT
 from voxtream.backends.orion.blobs import (
     BLOB_MANIFEST_NAME,
     ORION_ANE_SEQ,
+    export_aggregate_depth_blobs,
     export_depth_blobs,
     validate_depth_blobs,
 )
@@ -279,6 +280,9 @@ def export_depth_artifacts(
         np.savez(staging_dir / LAYER_REFERENCE_ARCHIVE, **layer_references)
         ane_references = _write_ane_references(staging_dir, layer_references)
         blob_manifest_path = export_depth_blobs(weight_arrays, staging_dir)
+        aggregate_manifest_path, aggregate_manifest = export_aggregate_depth_blobs(
+            weight_arrays, staging_dir, layer=0
+        )
 
         voxtream_root = Path(__file__).resolve().parents[3]
         source = {
@@ -356,6 +360,15 @@ def export_depth_artifacts(
             "blob_export": {
                 "manifest": BLOB_MANIFEST_NAME,
                 "sha256": sha256_file(blob_manifest_path),
+            },
+            "aggregate_blob_export": {
+                "manifest": str(
+                    aggregate_manifest_path.relative_to(staging_dir)
+                ),
+                "blob": f"weights/layer0_aggregate.blob",
+                "sha256": aggregate_manifest.sha256,
+                "schema_version": aggregate_manifest.schema_version,
+                "total_payload_bytes": aggregate_manifest.total_payload_bytes,
             },
         }
         manifest["identity_sha256"] = _manifest_identity(manifest)

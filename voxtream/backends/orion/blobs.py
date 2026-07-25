@@ -27,11 +27,17 @@ BLOB_MANIFEST_NAME = "depth_blobs.manifest.json"
 BLOB_HEADER_SIZE = 128
 MIL_BLOB_OFFSET = 64
 _CHUNK_MAGIC = b"\xef\xbe\xad\xde"
-# Per-chunk header size within a multi-chunk BLOBFILE.  The chunk header is
-# recorded in the manifest (not inline in the file) — the physical file is
-# [BLOB_HEADER][chunk_0_payload][chunk_1_payload]... with offsets tracked
-# externally.  This matches the aggregate-layer probe format.
-_AGGREGATE_BLOB_SCHEMA_VERSION = "voxtream.orion.aggregate-blobs/1.0"
+# Per-chunk header within a multi-chunk BLOBFILE.  The physical file layout is:
+#   [BLOB_HEADER (128 bytes)]
+#   [chunk_0_header (64 bytes)][chunk_0_payload]
+#   [chunk_1_header (64 bytes)][chunk_1_payload]
+#   ...
+# Each chunk header is 64-byte-aligned.  The MIL ``blob_offset`` references the
+# chunk header position; the private ANE compiler reads tensor data at
+# ``offset + 64``.  This matches the format proven by the 2026-07-25
+# aggregate-layer diagnostic probe and the plan-verified compile path.
+_CHUNK_HEADER_SIZE = 64
+_AGGREGATE_BLOB_SCHEMA_VERSION = "voxtream.orion.aggregate-blobs/1.1"
 
 
 @dataclass(frozen=True)
@@ -646,6 +652,29 @@ class MultiChunkManifest:
         }
 
 
+def _align64(value: int) -> int:
+    """Round up to the next 64-byte boundary."""
+    return (value + 63) & ~63
+
+
+def _make_chunk_header(payload_size: int, payload_offset: int) -> bytes:
+    """Build a 64-byte per-chunk header matching the ANE compiler contract.
+
+    Layout (little-endian):
+      [0:4]   magic  ef be ad de
+      [4]     version (1)
+      [8:12]  payload_size (uint32)
+      [16:20] payload_offset (uint32, absolute file offset of the payload)
+    Remaining bytes are zero.
+    """
+    hdr = bytearray(_CHUNK_HEADER_SIZE)
+    hdr[0:4] = _CHUNK_MAGIC
+    hdr[4] = 1
+    struct.pack_into("<I", hdr, 8, payload_size)
+    struct.pack_into("<I", hdr, 16, payload_offset)
+    return bytes(hdr)
+
+
 def write_multi_chunk_blob(
     path: Path | str,
     chunks: list[MultiChunkEntry],
@@ -654,9 +683,17 @@ def write_multi_chunk_blob(
 ) -> MultiChunkManifest:
     """Write N ordered fp16 tensors into one physical BLOBFILE.
 
-    The physical layout is: ``[BLOB_HEADER (128 bytes)][chunk_0_payload][chunk_1_payload]...``
-    Each chunk's absolute offset is recorded in the returned manifest; the
-    private compiler binds to these offsets via MIL BLOBFILE references.
+    The physical layout is::
+
+        [BLOB_HEADER (128 bytes)]
+        [chunk_0_header (64 bytes)][chunk_0_payload]
+        [chunk_1_header (64 bytes)][chunk_1_payload]
+        ...
+
+    Each chunk header is placed at a 64-byte-aligned offset.  The manifest's
+    ``offset`` field records the chunk-header position — this is the value
+    used as the MIL ``blob_offset``.  The private ANE compiler reads tensor
+    data at ``offset + 64``.
 
     This is the production-path counterpart to the aggregate-layer diagnostic
     probe that proved multi-tensor-per-BLOBFILE compilation works.
@@ -665,9 +702,10 @@ def write_multi_chunk_blob(
     if not chunks:
         raise ValueError("multi-chunk BLOBFILE requires at least one chunk")
 
-    payloads: list[bytes] = []
     records: list[MultiChunkRecord] = []
-    offset = BLOB_HEADER_SIZE  # first chunk starts after the file header
+    file_body = bytearray()  # everything after the 128-byte file header
+    offset = BLOB_HEADER_SIZE  # first chunk header starts after the file header
+    total_payload = 0
 
     for entry in chunks:
         array = np.asarray(entry.array)
@@ -678,16 +716,28 @@ def write_multi_chunk_blob(
                 f"chunk {entry.name!r} shape {array.shape} != target {entry.target_shape}"
             )
         payload = np.ascontiguousarray(array, dtype=np.dtype("<f2")).tobytes()
-        payloads.append(payload)
 
-        tensor_hash = _array_sha256(np.frombuffer(payload, dtype=np.dtype("<f2")).reshape(entry.target_shape))
+        # Align the chunk header to a 64-byte boundary; pad the file body.
+        aligned = _align64(offset)
+        if aligned > offset:
+            file_body.extend(b"\x00" * (aligned - offset))
+            offset = aligned
+
+        payload_offset = offset + _CHUNK_HEADER_SIZE
+        chunk_hdr = _make_chunk_header(len(payload), payload_offset)
+        file_body.extend(chunk_hdr)
+        file_body.extend(payload)
+
+        tensor_hash = _array_sha256(
+            np.frombuffer(payload, dtype=np.dtype("<f2")).reshape(entry.target_shape)
+        )
         chunk_hash = hashlib.sha256(payload).hexdigest()
 
         records.append(
             MultiChunkRecord(
                 name=entry.name,
                 mil_name=entry.mil_name,
-                offset=offset,
+                offset=offset,  # chunk HEADER offset (MIL blob_offset)
                 payload_bytes=len(payload),
                 target_shape=entry.target_shape,
                 target_dtype="float16",
@@ -695,23 +745,16 @@ def write_multi_chunk_blob(
                 chunk_sha256=chunk_hash,
             )
         )
-        offset += len(payload)
+        total_payload += len(payload)
+        offset = payload_offset + len(payload)
 
-    total_payload = sum(len(p) for p in payloads)
-    header = make_blob_header(total_payload)
+    # Build the complete file and patch the header's payload_size to cover
+    # everything after the file header (chunk headers + payloads + padding).
+    total_file = BLOB_HEADER_SIZE + len(file_body)
+    header = bytearray(make_blob_header(len(file_body)))
+    struct.pack_into("<I", header, 72, len(file_body))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(header + b"".join(payloads))
-
-    # Patch source_key after construction (it's optional and set by the caller
-    # via the MultiChunkEntry — but MultiChunkRecord is frozen, so we rebuild
-    # records that carry it).  This keeps the writer self-contained.
-    final_records = []
-    for entry, rec in zip(chunks, records):
-        if entry.name.startswith("_"):
-            pass  # constants may not have a source_key
-        # source_key is set by export_depth_blobs when it knows the checkpoint key;
-        # the low-level writer leaves it None.
-        final_records.append(rec)
+    path.write_bytes(bytes(header) + bytes(file_body))
 
     manifest = MultiChunkManifest(
         path=str(path),
@@ -719,7 +762,7 @@ def write_multi_chunk_blob(
         schema_version=_AGGREGATE_BLOB_SCHEMA_VERSION,
         total_payload_bytes=total_payload,
         sha256=sha256_file(path),
-        chunks=tuple(final_records),
+        chunks=tuple(records),
     )
     return manifest
 
@@ -743,19 +786,25 @@ def read_multi_chunk_blob(
     data_offset = struct.unpack_from("<I", data, 80)[0]
     if data_offset != BLOB_HEADER_SIZE:
         raise ValueError("aggregate BLOBFILE header data_offset is invalid")
-    if declared_payload != manifest.total_payload_bytes:
-        raise ValueError("aggregate BLOBFILE payload size does not match manifest")
-    if len(data) != data_offset + declared_payload:
-        raise ValueError("aggregate BLOBFILE file size does not match its payload declaration")
+    if declared_payload != len(data) - BLOB_HEADER_SIZE:
+        raise ValueError("aggregate BLOBFILE payload size does not match file size")
 
     results: dict[str, np.ndarray] = {}
     for chunk in manifest.chunks:
-        end = chunk.offset + chunk.payload_bytes
-        if chunk.offset < BLOB_HEADER_SIZE:
+        # Validate the per-chunk header at chunk.offset.
+        hdr_start = chunk.offset
+        if hdr_start < BLOB_HEADER_SIZE:
             raise ValueError(f"chunk {chunk.name!r} offset overlaps the file header")
-        if end > len(data):
-            raise ValueError(f"chunk {chunk.name!r} extends past end of file")
-        payload_bytes = data[chunk.offset:end]
+        if hdr_start + _CHUNK_HEADER_SIZE > len(data):
+            raise ValueError(f"chunk {chunk.name!r} header extends past end of file")
+        if data[hdr_start:hdr_start + 4] != _CHUNK_MAGIC:
+            raise ValueError(f"chunk {chunk.name!r} header magic is invalid")
+        # Payload starts at chunk.offset + _CHUNK_HEADER_SIZE.
+        payload_start = chunk.offset + _CHUNK_HEADER_SIZE
+        payload_end = payload_start + chunk.payload_bytes
+        if payload_end > len(data):
+            raise ValueError(f"chunk {chunk.name!r} payload extends past end of file")
+        payload_bytes = data[payload_start:payload_end]
         if hashlib.sha256(payload_bytes).hexdigest() != chunk.chunk_sha256:
             raise ValueError(f"chunk {chunk.name!r} payload hash mismatch (corruption)")
         array = np.frombuffer(
@@ -776,7 +825,7 @@ def validate_aggregate_blob(
     """Validate a multi-chunk aggregate BLOBFILE against its manifest section.
 
     This is the G009 reliability validator: re-reads the physical file, checks
-    every chunk's offset bounds, contiguity (no gaps/overlaps), payload hash,
+    every chunk's header, offset bounds, non-overlapping layout, payload hash,
     tensor hash, and the file-level hash.  Raises on any violation.
     """
     path = Path(path)
@@ -804,20 +853,26 @@ def validate_aggregate_blob(
             )
         )
 
-    # Check contiguity: chunks must be ordered, non-overlapping, no gaps.
+    # Check non-overlapping: each chunk occupies [offset, offset + CHUNK_HEADER_SIZE + payload_bytes).
     expected_offset = BLOB_HEADER_SIZE
     for rec in records:
-        if rec.offset != expected_offset:
-            if rec.offset < expected_offset:
+        chunk_span_start = rec.offset
+        chunk_span_end = rec.offset + _CHUNK_HEADER_SIZE + rec.payload_bytes
+        if rec.offset < expected_offset:
+            if rec.offset < BLOB_HEADER_SIZE:
                 raise ValueError(
-                    f"chunk {rec.name!r} overlaps the previous chunk "
-                    f"(offset {rec.offset} < expected {expected_offset})"
+                    f"chunk {rec.name!r} offset {rec.offset} overlaps the file header"
                 )
+            raise ValueError(
+                f"chunk {rec.name!r} overlaps the previous chunk "
+                f"(offset {rec.offset} < expected {expected_offset})"
+            )
+        if rec.offset > expected_offset:
             raise ValueError(
                 f"gap before chunk {rec.name!r} "
                 f"(offset {rec.offset} > expected {expected_offset})"
             )
-        expected_offset = rec.offset + rec.payload_bytes
+        expected_offset = chunk_span_end
 
     # Build a manifest and run the full read-back validation.
     manifest = MultiChunkManifest(
