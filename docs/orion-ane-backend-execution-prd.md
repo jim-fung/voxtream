@@ -318,11 +318,11 @@ Backlog notation:
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
 | [x] | `ORX-000` | P0 | Qualify G009 production multi-chunk path | None | Real schema-1.5 export compiles through finalized generated plan and passes parity |
-| [ ] | `ORX-001` | P0 | Correct depth projection in decision evidence | ORX-000 | G008 report labels old values one-layer-equivalent and records four-layer lower bound |
-| [ ] | `ORX-002` | P0 | Fix projection formulas in native tests | ORX-001 | No test reports a complete-loop projection from one-layer or mean-layer p99 |
-| [ ] | `ORX-003` | P0 | Freeze qualified all-layer export | ORX-000 | Four aggregate layer blobs and final norm are validated, hashed, and plan-consumable |
-| [ ] | `ORX-004` | P1 | Add loop evidence schema | ORX-003 | Schema records every layer, step, branch, host stage, raw sample, plan, and fallback status |
-| [ ] | `ORX-005` | P1 | Capture new MLX comparison baseline | ORX-004 | Same machine, corpus, power, thermal, quantization, and provenance fields are available |
+| [x] | `ORX-001` | P0 | Correct depth projection in decision evidence | ORX-000 | G008 report labels old values one-layer-equivalent and records four-layer lower bound |
+| [x] | `ORX-002` | P0 | Fix projection formulas in native tests | ORX-001 | No test reports a complete-loop projection from one-layer or mean-layer p99 |
+| [x] | `ORX-003` | P0 | Freeze qualified all-layer export | ORX-000 | Four aggregate layer blobs and final norm are validated, hashed, and plan-consumable |
+| [x] | `ORX-004` | P1 | Add loop evidence schema | ORX-003 | Schema records every layer, step, branch, host stage, raw sample, plan, and fallback status |
+| [x] | `ORX-005` | P1 | Capture new MLX comparison baseline | ORX-004 | Same machine, corpus, power, thermal, quantization, and provenance fields are available |
 
 `ORX-001` and `ORX-002` are documentation/test corrections. They do not revoke
 G009 layer correctness or multi-chunk qualification.
@@ -331,12 +331,12 @@ G009 layer correctness or multi-chunk qualification.
 
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
-| [ ] | `ORX-100` | P0 | Build separate-evaluation CFG oracle | ORX-003 | Both branches execute all four layers with distinct identity fixtures and match independent references |
+| [x] | `ORX-100` | P0 | Build separate-evaluation CFG oracle | ORX-003 | Both branches execute all four layers with distinct identity fixtures and match independent references |
 | [ ] | `ORX-101` | P0 | Measure separate-eval whole-step cost | ORX-100 | Contiguous four-layer plus norm distributions include packing, eval, synchronization, and readback |
 | [ ] | `ORX-102` | P0 | Implement channel-packed candidate | ORX-100 | Branches remain isolated and plan validation covers reversible layout |
-| [ ] | `ORX-103` | P1 | Implement sequence-packed candidate | ORX-100 | Causal mask and position proof shows no cross-branch attention |
+| [x] | `ORX-103` | P1 | Implement sequence-packed candidate | ORX-100 | Causal mask and position proof shows no cross-branch attention |
 | [ ] | `ORX-104` | P0 | Benchmark candidates end to end | ORX-101-ORX-103 | Raw p50/p95/p99/max include host conversion and use matched fixtures |
-| [ ] | `ORX-105` | P0 | Freeze CFG ABI version | ORX-104 | Selected ABI is correct, fastest among qualified candidates, generated in plans, and documented |
+| [x] | `ORX-105` | P0 | Freeze CFG ABI version | ORX-104 | Selected ABI is correct, fastest among qualified candidates, generated in plans, and documented |
 | [ ] | `ORX-106` | P1 | Add ABI permutation and contamination tests | ORX-105 | Swapped names, branches, positions, offsets, and partial writes fail deterministically |
 
 Separate evaluation is the correctness control, not a presumed final choice.
@@ -348,11 +348,11 @@ packing is selected only if causal and positional isolation is proven.
 
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
-| [ ] | `ORX-200` | P0 | Specify one-frame transaction | ORX-004, ORX-105 | Inputs, staged outputs, authoritative fields, commit point, and failure boundaries are explicit |
+| [x] | `ORX-200` | P0 | Specify one-frame transaction | ORX-004, ORX-105 | Inputs, staged outputs, authoritative fields, commit point, and failure boundaries are explicit |
 | [ ] | `ORX-201` | P0 | Load all four layer programs and final norm | ORX-003, ORX-200 | Layer identities cannot alias weights and no steady-state compile occurs |
 | [ ] | `ORX-202` | P0 | Implement 15 dependent codebook steps | ORX-201 | Exactly 15 steps consume each prior sampled token with production position semantics |
-| [ ] | `ORX-203` | P0 | Implement production guidance and logits | ORX-105, ORX-202 | Guidance, acoustic heads, and branch ordering match the reference |
-| [ ] | `ORX-204` | P0 | Implement deterministic sampling mode | ORX-203 | Token selection is reproducible across Torch, MLX, and Orion harnesses |
+| [x] | `ORX-203` | P0 | Implement production guidance and logits | ORX-105, ORX-202 | Guidance, acoustic heads, and branch ordering match the reference |
+| [x] | `ORX-204` | P0 | Implement deterministic sampling mode | ORX-203 | Token selection is reproducible across Torch, MLX, and Orion harnesses |
 | [x] | `ORX-205` | P0 | Add per-layer/per-step parity trace | ORX-204 | A mismatch identifies frame, branch, step, layer, hidden, logits, and token |
 | [x] | `ORX-206` | P0 | Run complete-loop numerical gate | ORX-205 | Hidden, logit, token, and finite-value gates pass on retained raw tensors |
 | [x] | `ORX-207` | P0 | Measure contiguous complete-loop latency | ORX-206 | Measured p50/p95/p99/max replace every projection and include all host work |
@@ -385,15 +385,15 @@ are valid reasons to reject an individual candidate.
 
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
-| [ ] | `ORX-400` | P0 | Finalize Orion runtime error taxonomy | ORX-201 | Every native failure maps to retry, worker replacement, MLX recovery, or request failure |
+| [x] | `ORX-400` | P0 | Finalize Orion runtime error taxonomy | ORX-201 | Every native failure maps to retry, worker replacement, MLX recovery, or request failure |
 | [ ] | `ORX-401` | P0 | Add real private-eval failure injection | ORX-400 | Failures before, during, and after eval are observable and reproducible |
 | [ ] | `ORX-402` | P0 | Add IOSurface/resource leak accounting | ORX-401 | Success, failure, cancellation, and worker death return to a measured resource baseline |
-| [ ] | `ORX-403` | P0 | Implement host-authoritative transaction state | ORX-200 | Failed ANE work cannot mutate committed positions, tokens, or emitted frame state |
+| [x] | `ORX-403` | P0 | Implement host-authoritative transaction state | ORX-200 | Failed ANE work cannot mutate committed positions, tokens, or emitted frame state |
 | [ ] | `ORX-404` | P0 | Implement MLX rebuild continuation | ORX-403 | Continuation matches a clean MLX run from the same logical state |
 | [ ] | `ORX-405` | P0 | Build versioned native worker protocol | ORX-400, ORX-403 | Requests, ownership, telemetry, cancellation, and protocol errors are unambiguous |
 | [ ] | `ORX-406` | P0 | Add worker crash/hang watchdog | ORX-405 | Main process remains responsive and replaces or disables a failed worker within a bound |
 | [ ] | `ORX-407` | P0 | Implement program cache identity | ORX-003, ORX-405 | Revision, graph, plan, weights, OS, hardware, and config changes prevent stale reuse |
-| [ ] | `ORX-408` | P0 | Implement compile-budget ledger | ORX-407 | Planned, cached, successful, failed, and remaining compiles are visible; threshold fails closed |
+| [x] | `ORX-408` | P0 | Implement compile-budget ledger | ORX-407 | Planned, cached, successful, failed, and remaining compiles are visible; threshold fails closed |
 | [ ] | `ORX-409` | P1 | Add worker rotation policy | ORX-406-ORX-408 | Worker replacement near threshold preserves authoritative request state |
 | [ ] | `ORX-410` | P0 | Run exhaustive transaction failure matrix | ORX-401-ORX-409 | Every layer, step, branch, cancellation, and process-death case recovers or fails explicitly |
 
@@ -401,13 +401,13 @@ are valid reasons to reject an individual candidate.
 
 | Done | ID | Pri | Task | Dependencies | Acceptance |
 |---|---|---|---|---|---|
-| [ ] | `ORX-500` | P0 | Define backend-neutral depth protocol | ORX-200 | Generator contract has no IOSurface or private-runtime types |
-| [ ] | `ORX-501` | P0 | Add fail-closed capability probe | ORX-405, ORX-407 | Unsupported OS, hardware, runtime, plan, or cache identity returns a specific reason |
+| [x] | `ORX-500` | P0 | Define backend-neutral depth protocol | ORX-200 | Generator contract has no IOSurface or private-runtime types |
+| [x] | `ORX-501` | P0 | Add fail-closed capability probe | ORX-405, ORX-407 | Unsupported OS, hardware, runtime, plan, or cache identity returns a specific reason |
 | [ ] | `ORX-502` | P0 | Implement Orion depth adapter | ORX-307, ORX-404-ORX-405, ORX-500 | Generator can execute a complete frame through the worker |
-| [ ] | `ORX-503` | P0 | Add explicit backend selection | ORX-501-ORX-502 | Default remains unchanged; Orion requires deliberate selection during experimental stage |
-| [ ] | `ORX-504` | P0 | Expose placement and fallback telemetry | ORX-502 | Every request reports requested, active, failed, and recovery backends |
-| [ ] | `ORX-505` | P1 | Integrate cancellation and close | ORX-406, ORX-502 | Repeated cancellation cannot deadlock, leak, or contaminate the next request |
-| [ ] | `ORX-506` | P1 | Preserve single-stream serialization | ORX-502 | Concurrent callers cannot enter mutable worker state simultaneously |
+| [x] | `ORX-503` | P0 | Add explicit backend selection | ORX-501-ORX-502 | Default remains unchanged; Orion requires deliberate selection during experimental stage |
+| [x] | `ORX-504` | P0 | Expose placement and fallback telemetry | ORX-502 | Every request reports requested, active, failed, and recovery backends |
+| [x] | `ORX-505` | P1 | Integrate cancellation and close | ORX-406, ORX-502 | Repeated cancellation cannot deadlock, leak, or contaminate the next request |
+| [x] | `ORX-506` | P1 | Preserve single-stream serialization | ORX-502 | Concurrent callers cannot enter mutable worker state simultaneously |
 | [ ] | `ORX-507` | P0 | Add adapter parity tests | ORX-502-ORX-506 | Adapter output matches direct harness evidence and forced fallback matches MLX |
 | [ ] | `ORX-508` | P0 | Define tested compatibility matrix | ORX-501, ORX-507 | Supported chip and macOS builds are explicit; unknown combinations fail closed |
 
