@@ -76,8 +76,10 @@ import numpy as np
 from voxtream.backends.interface import BackendCapabilities
 from voxtream.backends.orion import ORION_ROOT
 from voxtream.backends.orion.errors import OrionError
+from voxtream.backends.orion.leaks import ResourceAccountant
 from voxtream.backends.orion.ledger import CompileLedger
 from voxtream.backends.orion.state import NUM_CODEBOOK_STEPS
+from voxtream.backends.orion.watchdog import WorkerWatchdog
 
 # ---------------------------------------------------------------------------
 # Wire-format constants
@@ -323,6 +325,8 @@ class OrionRunner:
         export_dir: Path | None = None,
         ledger: CompileLedger | None = None,
         evidence_dir: Path | None = None,
+        accountant: ResourceAccountant | None = None,
+        watchdog: WorkerWatchdog | None = None,
     ) -> None:
         self._orion_binary: Path = (
             Path(orion_binary) if orion_binary is not None else ORION_ROOT / "orion"
@@ -339,6 +343,24 @@ class OrionRunner:
             Path(evidence_dir) if evidence_dir is not None else None
         )
         self._evidence_seq: int = 0
+        # Optional resource-leak accountant (ORX-402). When attached, the
+        # runner tracks the per-frame temp dir and the depth-eval subprocess
+        # around their lifetimes (release in finally) and mirrors the worker-
+        # reported live ANE surface count from the evidence JSON. When None
+        # (the default), accounting is skipped — zero overhead, today's
+        # behavior. See leaks.py.
+        self._accountant: ResourceAccountant | None = accountant
+        # Optional crash/hang watchdog (ORX-406). When attached AND the
+        # subprocess is NOT mocked, eval_depth_frame switches from
+        # subprocess.run to Popen + watchdog.start_monitor + communicate, so
+        # a hung worker is observed independently of the in-line timeout and
+        # the on_hung/on_dead callbacks can drive worker rotation. When None
+        # (the default) OR when a test mocks subprocess.run (which replaces
+        # the shared stdlib subprocess.run attribute — see
+        # _subprocess_is_mocked), the runner uses subprocess.run exactly as
+        # before: the watchdog is skipped, the mocked-subprocess test
+        # contract is preserved, and there is zero overhead. See watchdog.py.
+        self._watchdog: WorkerWatchdog | None = watchdog
 
     # -- capability probe --------------------------------------------------
 
@@ -425,6 +447,18 @@ class OrionRunner:
                 )
 
         tmpdir = Path(tempfile.mkdtemp(prefix="orion-depth-"))
+        # Track the temp dir with the resource accountant (ORX-402) BEFORE any
+        # work that can fail. Released unconditionally in the finally block so a
+        # path that returns to baseline produces a zero delta regardless of
+        # success, failure, cancellation, or worker death.
+        #
+        # ``proc_handle`` is the per-call token for the depth-eval subprocess
+        # (see the invocation block below). Initialized here so the finally
+        # block can release it even if the invocation was never reached (e.g.
+        # an exception while writing the input files); release is idempotent.
+        proc_handle = id(request)
+        if self._accountant is not None:
+            self._accountant.track_temp_dir(tmpdir)
         try:
             input_dir = tmpdir / "input"
             output_dir = tmpdir / "output"
@@ -451,29 +485,114 @@ class OrionRunner:
 
             # Invoke; translate the two subprocess-level failures into the
             # native taxonomy. Everything else is handled by exit-code mapping.
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=_DEPTH_EVAL_TIMEOUT_S,
-                )
-            except subprocess.TimeoutExpired as exc:
-                return self._failure(
-                    OrionError.ERR_TIMEOUT,
-                    f"orion depth-eval timed out after {exc.timeout}s",
-                )
-            except FileNotFoundError:
-                return self._failure(
-                    OrionError.ERR_WORKER_DIED,
-                    f"orion binary not found: {binary}",
-                )
+            #
+            # Two invocation paths:
+            #
+            #  * Default (no watchdog, OR subprocess is mocked): use
+            #    ``subprocess.run`` exactly as before. This preserves the
+            #    mocked-subprocess test contract (see ``_subprocess_is_mocked``)
+            #    and is zero-overhead when no watchdog is attached.
+            #
+            #  * Watchdog (watchdog attached AND subprocess is real): use
+            #    ``Popen`` + ``watchdog.start_monitor(proc)`` + a bounded
+            #    ``proc.communicate(timeout=...)``. The communicate timeout is
+            #    the watchdog's hard deadline (the PRD "bound") so the in-line
+            #    timeout and the monitor declaration agree. Both
+            #    ``WatchdogTimeout`` (from the monitor, surfaced here as a
+            #    state check) and ``subprocess.TimeoutExpired`` map to
+            #    ``ERR_TIMEOUT``. ``end_frame`` + ``stop_monitor`` always run
+            #    in the finally block so the watchdog never leaks a thread or a
+            #    BUSY state across frames.
+            use_watchdog = self._watchdog is not None and not _subprocess_is_mocked()
 
-            error = _exit_code_to_error(proc.returncode)
+            # Track the depth-eval subprocess (ORX-402). ``subprocess.run`` does
+            # not expose a pid until the child has already exited, so the
+            # default path tracks the per-call ``proc_handle`` token (initialized
+            # above the try as ``id(request)``); the watchdog (Popen) path
+            # tracks the real pid once the child exists. Released in the finally
+            # block so a subprocess that never got reaped shows up as a leak.
+            if self._accountant is not None and not use_watchdog:
+                self._accountant.track_subprocess(proc_handle)
+
+            returncode: int
+            stderr: bytes
+            if use_watchdog:
+                assert self._watchdog is not None  # narrowed for type checkers
+                self._watchdog.begin_frame()
+                # The hard deadline is the PRD "bound"; the absolute cap stays
+                # _DEPTH_EVAL_TIMEOUT_S so a misconfigured tiny hard_ms still
+                # cannot wait longer than the frame budget.
+                hard_deadline_s = min(
+                    self._watchdog.deadline.hard_ms / 1000.0,
+                    _DEPTH_EVAL_TIMEOUT_S,
+                )
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                except FileNotFoundError:
+                    self._watchdog.end_frame(OrionError.ERR_WORKER_DIED)
+                    return self._failure(
+                        OrionError.ERR_WORKER_DIED,
+                        f"orion binary not found: {binary}",
+                    )
+                # Track the real pid now that the child exists (ORX-402).
+                if self._accountant is not None:
+                    self._accountant.track_subprocess(proc.pid)
+                    proc_handle = proc.pid
+                self._watchdog.start_monitor(proc, frame_label="depth-eval")
+                try:
+                    out, err = proc.communicate(timeout=hard_deadline_s)
+                    returncode = proc.returncode
+                    stderr = err or b""
+                except subprocess.TimeoutExpired:
+                    # Kill the child so it does not outlive the frame; reap it.
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass  # child un-killable (e.g. uninterruptible sleep)
+                    self._watchdog.end_frame(OrionError.ERR_TIMEOUT)
+                    self._watchdog.stop_monitor()
+                    return self._failure(
+                        OrionError.ERR_TIMEOUT,
+                        f"orion depth-eval timed out after {hard_deadline_s}s",
+                    )
+            else:
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        timeout=_DEPTH_EVAL_TIMEOUT_S,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    return self._failure(
+                        OrionError.ERR_TIMEOUT,
+                        f"orion depth-eval timed out after {exc.timeout}s",
+                    )
+                except FileNotFoundError:
+                    return self._failure(
+                        OrionError.ERR_WORKER_DIED,
+                        f"orion binary not found: {binary}",
+                    )
+                returncode = proc.returncode
+                stderr = proc.stderr or b""
+
+            error = _exit_code_to_error(returncode)
+            if use_watchdog:
+                # The watchdog path's finally: record the mapped error and
+                # stop the monitor. Done here (rather than at the communicate
+                # try/except) so the success AND non-timeout-failure paths
+                # share one cleanup. The timeout path already cleaned up.
+                self._watchdog.end_frame(error)
+                self._watchdog.stop_monitor()
             if error is not OrionError.OK:
-                detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                detail = stderr.decode("utf-8", errors="replace").strip()
                 return self._failure(
                     error,
-                    detail or f"orion depth-eval exited with code {proc.returncode}",
+                    detail or f"orion depth-eval exited with code {returncode}",
                 )
 
             # Success path: deserialize outputs. The CLI writes
@@ -504,6 +623,8 @@ class OrionRunner:
             # Wire-format keys the Orion depth-eval CLI actually emits:
             #   compile_count_delta (int) — fresh compiles this invocation
             #   timing.full_loop.{p50_ms,p95_ms,p99_ms,max_ms,mean_ms,...}
+            #   resources.surfaces_live (int) — live ANE IOSurfaces at end of
+            #     frame (host-side mirror for ORX-402 leak accounting)
             # Older evidence used a top-level `compile_count` and a flat
             # `timing_ms`/`timing` block; accept those for back-compat.
             compile_count = int(
@@ -511,6 +632,20 @@ class OrionRunner:
                              evidence.get("compile_count", 0))
             )
             timing_ms = _extract_timing_ms(evidence)
+
+            # Mirror the worker-reported live ANE surface count into the
+            # accountant (ORX-402). A worker that freed all its IOSurfaces
+            # reports 0; one that leaked reports a nonzero count, which
+            # assert_at_baseline catches at the transaction boundary.
+            if self._accountant is not None:
+                resources = evidence.get("resources")
+                surfaces_live = (
+                    resources.get("surfaces_live")
+                    if isinstance(resources, dict)
+                    else None
+                )
+                if isinstance(surfaces_live, int):
+                    self._accountant.record_surfaces(surfaces_live)
 
             # Persist evidence if a sink is configured; the temp copy below is
             # about to be removed by the finally block.
@@ -535,6 +670,14 @@ class OrionRunner:
                 evidence_path=persisted_evidence,
             )
         finally:
+            # ORX-402: release the tracked resources unconditionally so every
+            # outcome (success, failure, cancellation, worker death) returns to
+            # a zero delta. Releases are idempotent, so a path that never
+            # reached tracking (e.g. mkdtemp succeeded but Popen raised before
+            # the watchdog's track_subprocess) is still safe.
+            if self._accountant is not None:
+                self._accountant.release_subprocess(proc_handle)
+                self._accountant.release_temp_dir(tmpdir)
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     # -- internals ---------------------------------------------------------
