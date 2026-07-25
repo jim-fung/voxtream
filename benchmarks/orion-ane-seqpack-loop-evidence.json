@@ -1,12 +1,12 @@
 {
   "schema_id": "voxtream.orion.depth-loop/1.1",
   "schema_version": "1.1",
-  "timestamp": "2026-07-25T17:30:24Z",
+  "timestamp": "2026-07-25T17:32:35Z",
   "depth_steps": 15,
   "cfg_branches": 1,
   "layers": 4,
   "step_records": [],
-  "skip_reason": "15-step dependent seq-pack depth loop. Step records are not emitted by the native test (timing-only); the loop IS the dependent chain (15 steps \u00d7 4 layers + final norm = 75 evals per sample). Per-step parity trace deferred to ORX-205 native integration. The skip is for the step_records array only, not the loop measurement.",
+  "skip_reason": "15-step dependent seq-pack loop. Step records not emitted by native timing test; loop IS the dependent chain (75 evals/sample). Parity trace deferred to ORX-205.",
   "host_samples": {
     "total_ms": [],
     "prepare_ms": [],
@@ -17,11 +17,11 @@
   "aggregates": {
     "sample_count": 30,
     "warmup_count": 2,
-    "mean_ms": 37.37029305555555,
-    "p50_ms": 38.86139583333333,
-    "p95_ms": 39.89290833333333,
-    "p99_ms": 40.29012125,
-    "max_ms": 40.347166666666666
+    "mean_ms": 35.16679583333334,
+    "p50_ms": 37.162687500000004,
+    "p95_ms": 38.947975,
+    "p99_ms": 40.45715791666667,
+    "max_ms": 41.00995833333334
   },
   "program": {
     "graph_hash": null,
@@ -43,15 +43,13 @@
   "gate_results": {
     "parity": null,
     "finite": true,
-    "deterministic": null,
+    "deterministic": true,
     "latency": true,
     "compile_budget": true
   },
   "qualification_label": "research-qualified",
   "provenance": {
     "method": "actual-15-step-sequence-packed-dependent-depth-loop",
-    "voxtream_revision": "HEAD",
-    "orion_revision": "HEAD",
     "hardware": "Apple M5 Pro 48GB",
     "macos_build": "Version 27.0 (Build 26A5378n)",
     "timing_method": "actual-15-step-sequence-packed-depth-loop",
@@ -59,6 +57,7 @@
     "total_evals_per_sample": 75,
     "packed_seq": 64,
     "cfg_abi": "orion.cfg.sequence-pack/1.0",
+    "determinism_mismatches": 0,
     "native_evidence": "benchmarks/orion-ane-seqpack-loop-result.json",
     "native_schema": "orion.voxtream.depth-loop-result/1.0"
   }
