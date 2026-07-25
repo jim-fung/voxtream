@@ -55,6 +55,10 @@ class SpeechGenerator:
         transformer_backend: str = "torch",
         quantize: int = 0,
         quantize_bits: int = 8,
+        depth_backend: str = "default",
+        orion_export_dir: str | None = None,
+        orion_embeddings_path: str | None = None,
+        orion_audio_head_path: str | None = None,
     ):
         self.config = config
         self.logger = logging.getLogger("voxtream")
@@ -75,6 +79,11 @@ class SpeechGenerator:
             raise ValueError("quantize must be 0 or a positive group size")
         if quantize_bits not in {4, 8}:
             raise ValueError("quantize_bits must be 4 or 8")
+        if depth_backend == "orion" and transformer_backend != "mlx":
+            raise ValueError(
+                "depth_backend='orion' requires transformer_backend='mlx' "
+                "(Orion wraps the MLX adapter; phone/temporal stay on MLX)"
+            )
 
         self._warn_unquantized_mlx(transformer_backend, quantize)
 
@@ -105,6 +114,32 @@ class SpeechGenerator:
 
         self.model = model
         self.transformer_backend = transformer_backend
+        # Orion depth backend: wrap the MLX adapter so depth frames run on the
+        # ANE via the Orion subprocess. Phone/temporal stay on MLX. On any
+        # Orion failure the adapter falls back to MLX depth (ORX-404).
+        if depth_backend == "orion":
+            from voxtream.backends.orion.selection import select_depth_backend
+
+            selection = select_depth_backend(
+                depth_backend="orion",
+                mlx_adapter=model,
+                export_dir=orion_export_dir,
+                embeddings_path=orion_embeddings_path,
+                audio_head_path=orion_audio_head_path,
+                max_compiles_per_frame=20,
+                fail_closed=False,  # generator must serve frames; fall back to MLX
+            )
+            if selection.adapter is not None:
+                self.model = selection.adapter
+                self.logger.info(
+                    "Orion depth backend active (hybrid: ANE depth + MLX phone/temporal)"
+                )
+            else:
+                self.logger.warning(
+                    "Orion depth backend requested but unavailable (%s); "
+                    "falling back to MLX depth",
+                    selection.capability.detail if selection.capability else "unknown",
+                )
         if transformer_backend == "mlx":
             from voxtream.backends.mlx.mimi import MLXMimiAdapter
             from huggingface_hub import hf_hub_download

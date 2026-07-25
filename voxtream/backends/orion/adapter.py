@@ -450,15 +450,15 @@ class DepthAdapter:
                 for _ in range(result.compile_count):
                     self._ledger.record_compile(success=True, cached=False)
 
-            # Build the depth token MLX array [2, 15]: repeat the 15 tokens
-            # across both CFG branches (matching the MLX loop's batch layout,
-            # where both branches carry the same sampled token from step 2).
+            # Build the depth token MLX array [1, 15]: one authoritative
+            # CFG-combined token sequence (matching the MLX loop's c0_sample
+            # shape of [1,1] so concatenate([c0, depth_tokens], axis=1) yields
+            # [1, 16]). Both CFG branches share the same sampled token from
+            # step 2 onward by construction.
             import mlx.core as mx
 
             tokens_arr = np.array(tokens, dtype=np.int32)
-            tokens_mx = mx.array(
-                np.broadcast_to(tokens_arr[None, :], (2, NUM_CODEBOOK_STEPS)).copy()
-            )
+            tokens_mx = mx.array(tokens_arr[None, :])  # [1, 15]
 
             latency = {"orion_eval": orion_ms}
             latency.update(result.timing_ms)

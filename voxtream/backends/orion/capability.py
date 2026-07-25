@@ -276,11 +276,29 @@ def _validate_export_manifest(manifest_path: Path) -> str | None:
         )
     aggregate = manifest.get("aggregate_blob_export", {})
     layers = aggregate.get("layers")
-    if not isinstance(layers, list) or len(layers) != DEPTH_SPEC.num_layers:
-        return (
-            f"export manifest lists {0 if layers is None else len(layers)} "
-            f"layer aggregates; required {DEPTH_SPEC.num_layers}"
-        )
+    has_aggregates = isinstance(layers, list) and len(layers) == DEPTH_SPEC.num_layers
+    if not has_aggregates:
+        # The depth-eval CLI rebuilds aggregates at runtime from per-layer
+        # weight directories (weights/layer{0..3}/). Accept that layout too:
+        # require all four per-layer weight dirs to exist on disk.
+        export_root_path = Path(manifest_path).parent
+        if export_root_path is None:
+            return (
+                f"export manifest lists {0 if layers is None else len(layers)} "
+                f"layer aggregates; required {DEPTH_SPEC.num_layers} (and no "
+                f"export path to fall back to per-layer weights)"
+            )
+        missing = []
+        for n in range(DEPTH_SPEC.num_layers):
+            layer_dir = export_root_path / "weights" / f"layer{n}"
+            if not layer_dir.is_dir():
+                missing.append(f"weights/layer{n}")
+        if missing:
+            return (
+                f"export manifest lists {0 if layers is None else len(layers)} "
+                f"layer aggregates and is missing per-layer weight dirs: "
+                f"{', '.join(missing)}"
+            )
     return None
 
 
