@@ -190,6 +190,15 @@ archived 15-program 4-layer chain bit-for-bit (final-norm max_abs
 Compiler budget: 8 of the 10 bounded fresh compile attempts were consumed
 across all probe runs.
 
+**Update (2026-07-25, ORX-102):** the identity channel-count probe
+(`Orion/tests/test_voxtream_probe_channels.m`, Orion commit `0c729dd`) consumed
+the **9th** bounded fresh compile attempt (delta=1, M5 Pro, weight-free
+elementwise-add graph at 2048 channels × seq=32 — PASSES). This probe validated
+I/O surface / channel-layout support only, not conv MAC routing. The conv-
+routing probe at 2048 channels (the load-bearing op for the real channel-packed
+depth layer) is the next bounded attempt. **Bounded diagnostic budget: 9/10
+consumed, 1 remaining.**
+
 Evidence: `benchmarks/orion-ane-aggregate-layer-probe.json` (schema
 `orion.voxtream.aggregate-layer-result/1.0`); MIL, chunk-offset table, and
 output dumps in `benchmarks/orion-aggregate-layer-debug/`.
