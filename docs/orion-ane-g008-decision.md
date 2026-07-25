@@ -237,18 +237,17 @@ file with offsets from the manifest.
 
 ### Plan-Verified Compile Result
 
-| Gate | Value | Threshold | Result |
-|---|---:|---:|---|
-| ANE compiles consumed | 1 | ≤ 90/process | Pass |
-| Plan cached | yes | — | Pass |
-| max_abs (batch0, tokens [0,16)) | 0.015625 | ≤ 0.03 | Pass |
-| relative_l2 (batch0, tokens [0,16)) | 0.000421 | ≤ 0.005 | Pass |
-| Contiguous p50 | 0.504 ms | — | — |
-| Contiguous p99 | 0.543 ms | — | — |
-| Projected separate-CFG depth (p99×15×2) | 16.3 ms | < 60 ms | Pass (3.7× margin) |
+| Gate | Batch 0 (CFG guidance) | Batch 1 (CFG generation) | Threshold | Result |
+|---|---:|---:|---:|---|
+| ANE compiles consumed | 1 | (cached) | ≤ 90/process | Pass |
+| max_abs (tokens [0,16)) | 0.015625 | 0.015625 | ≤ 0.03 | Pass |
+| relative_l2 (tokens [0,16)) | 0.000421 | 0.000384 | ≤ 0.005 | Pass |
+| Contiguous p99 | 0.491 ms | — | — | — |
+| Projected separate-CFG depth (p99×15×2) | 14.7 ms | — | < 60 ms | Pass (4.1× margin) |
 
-Parity and timing are identical to the diagnostic bypass path — the
-production plan-verified path produces the same numerical result.
+Both CFG fixture branches (guidance and generation) pass parity through the
+plan-verified path. ANE output tensors retained for Torch/MLX/ANE comparison
+at `ane_references/ane_plan_verified_layer0_output.batch{0,1}.fp16.bin`.
 
 ## VXANE-G008: SIGNED CONTINUATION DECISION
 
