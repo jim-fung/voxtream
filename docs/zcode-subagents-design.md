@@ -1,6 +1,6 @@
 # VoXtream / Orion — ZCode Sub-Agent Set Design
 
-**Status:** Design spec (not yet installed as loadable agents)
+**Status:** Design spec — agents installed at `/Users/dekal/.zcode/agents/voxtream-*.md`
 **Scope:** Tailored to `docs/orion-ane-backend-execution-prd.md` (the execution charter) and the `AGENTS.md` hindsight discipline.
 **Last updated:** 2026-07-25
 
@@ -437,18 +437,24 @@ Two coexisting formats are present on this machine:
 1. **Skills (verified-working pattern).** `~/.agents/skills/<name>/SKILL.md` with
    `name:` + `description:` frontmatter (triggers embedded in the description
    prose). The existing `voxtream-server`, `voxtream-tts`, `voxtream-training`
-   skills follow this shape. This is the recommended installation target because
-   it is demonstrably wired into the runtime.
+   skills follow this shape.
 2. **Custom agent files.** `~/.zcode/agents/<name>.md` with `name`, `description`,
-   `color`, `model` frontmatter. Format is correct, but runtime registration as
-   selectable `subagent_type` values is **unconfirmed** for this ZCode build (the
-   five existing files target a different project). Treat as secondary.
+   `tools`, `model`, `color` frontmatter — the format used by the
+   `feature-dev`, `atomic-agents`, and `code-modernization` plugin agents.
 
-**Recommendation:** implement each agent as a skill at
-`~/.agents/skills/voxtream-<role>/SKILL.md` first; mirror to
-`~/.zcode/agents/voxtream-<role>.md` only if the live build is confirmed to
-discover them. Each skill's body should encode the contract above (triggers,
-preflight, postflight, refuses-to, handoffs, exact commands).
+**Installed (2026-07-25):** all seven agents are implemented as custom agent
+files at `/Users/dekal/.zcode/agents/voxtream-*.md`, matching the plugin-agent
+frontmatter schema (`name`, `description`, `tools`, `model: sonnet`, `color`).
+Tool grants are scoped to each agent's operational need (e.g. the read-only
+guardians have no `Write`/`Edit`; the Redesign Author and PRD Steward carry
+`Write`/`Edit` because they produce documents and edit the backlog).
+
+Each agent body encodes the contract above (triggers, preflight, postflight,
+refuses-to, handoffs, exact commands) and ends with a pointer back to the
+relevant section of this design doc. A sub-agent review verified all seven
+against the PRD, the Orion `binding_plan.h` header, and the VoXtream source;
+the one factual error found (`OrionBindingPlanWeight` field list) and two nits
+were fixed before install.
 
 **Naming.** Match the existing family: `voxtream-ane-budget-gatekeeper`,
 `voxtream-evidence-validator`, `voxtream-redesign-author`,
