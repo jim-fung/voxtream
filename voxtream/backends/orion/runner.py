@@ -241,6 +241,17 @@ class OrionDepthEvalRequest:
             forwarded to the CLI as ``--protocol-version``. Defaults to the
             current :data:`PROTOCOL_VERSION`; lower it only when intentionally
             speaking to an older CLI.
+        recurrence: when True, request REAL autoregressive token production
+            (the ``--recurrence`` CLI flag). The CLI emits ``tokens.bin`` with
+            15 sampled int32 tokens. When False (default) the CLI runs the
+            legacy fixed-input diagnostic loop and emits no tokens.
+        c0_token: the semantic codebook-0 token (0..2049) seeding the
+            recurrence. Required when ``recurrence=True``.
+        cfg_gamma: acoustic CFG scale (default 3.0).
+        embeddings_path: path to ``audio_embeddings.fp32.bin`` (raw LE fp32,
+            shape [32800,1024]). Required when ``recurrence=True``.
+        audio_head_path: optional path to ``audio_head.fp32.bin``. Defaults to
+            ``<export_dir>/audio_head.fp32.bin`` when recurrence is requested.
     """
 
     export_dir: Path
@@ -249,6 +260,11 @@ class OrionDepthEvalRequest:
     max_compiles: int = 3
     orion_binary: Path | None = None
     protocol_version: int = PROTOCOL_VERSION
+    recurrence: bool = False
+    c0_token: int | None = None
+    cfg_gamma: float = 3.0
+    embeddings_path: Path | str | None = None
+    audio_head_path: Path | str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.export_dir, Path):
@@ -390,6 +406,12 @@ def _build_depth_eval_cmd(
     evidence_path: Path,
     max_compiles: int,
     protocol_version: int,
+    *,
+    recurrence: bool = False,
+    c0_token: int | None = None,
+    cfg_gamma: float = 3.0,
+    embeddings_path: Path | str | None = None,
+    audio_head_path: Path | str | None = None,
 ) -> list[str]:
     """Construct the ``orion depth-eval`` argv list.
 
@@ -398,8 +420,13 @@ def _build_depth_eval_cmd(
     existing flag set are asserted in ``tests/test_orion_protocol_version.py``
     by calling this directly. The CLI flag ORDER is part of the contract
     callers may rely on, so keep it stable across bumps.
+
+    When ``recurrence=True`` is set, the argv additionally requests real
+    autoregressive token production (``--recurrence``, ``--embeddings``,
+    ``--c0``, ``--gamma``, optional ``--audio-head``). The CLI then writes
+    ``<output_dir>/tokens.bin`` with 15 sampled int32 tokens.
     """
-    return [
+    cmd = [
         str(binary),
         "depth-eval",
         "--export-dir",
@@ -418,6 +445,23 @@ def _build_depth_eval_cmd(
         "--protocol-version",
         str(protocol_version),
     ]
+    if recurrence:
+        cmd.append("--recurrence")
+        if embeddings_path is None:
+            raise ValueError(
+                "recurrence=True requires embeddings_path "
+                "(audio_embeddings.fp32.bin, shape [32800,1024])"
+            )
+        if c0_token is None:
+            raise ValueError(
+                "recurrence=True requires c0_token (semantic codebook-0 token)"
+            )
+        cmd += ["--embeddings", str(embeddings_path)]
+        if audio_head_path is not None:
+            cmd += ["--audio-head", str(audio_head_path)]
+        cmd += ["--c0", str(int(c0_token))]
+        cmd += ["--gamma", str(float(cfg_gamma))]
+    return cmd
 
 
 def _check_protocol_version(evidence: dict, expected: int) -> int | None:
@@ -636,6 +680,11 @@ class OrionRunner:
                 evidence_path=evidence_path,
                 max_compiles=request.max_compiles,
                 protocol_version=request.protocol_version,
+                recurrence=request.recurrence,
+                c0_token=request.c0_token,
+                cfg_gamma=request.cfg_gamma,
+                embeddings_path=request.embeddings_path,
+                audio_head_path=request.audio_head_path,
             )
 
             # Invoke; translate the two subprocess-level failures into the
@@ -762,12 +811,23 @@ class OrionRunner:
                 output_uncond = _read_hidden(
                     output_dir / "final_norm_uncond.fp16.bin"
                 )
-                tokens_cond = _read_tokens_optional(
-                    output_dir / "tokens_cond.bin"
+                # Recurrence mode writes ONE authoritative token sequence at
+                # tokens.bin (CFG produces one combined token per step, fed
+                # back to both branches). Legacy mode may write per-branch
+                # tokens_cond.bin/tokens_uncond.bin; prefer tokens.bin.
+                single_tokens = _read_tokens_optional(
+                    output_dir / "tokens.bin"
                 )
-                tokens_uncond = _read_tokens_optional(
-                    output_dir / "tokens_uncond.bin"
-                )
+                if single_tokens is not None:
+                    tokens_cond = single_tokens
+                    tokens_uncond = single_tokens
+                else:
+                    tokens_cond = _read_tokens_optional(
+                        output_dir / "tokens_cond.bin"
+                    )
+                    tokens_uncond = _read_tokens_optional(
+                        output_dir / "tokens_uncond.bin"
+                    )
             except (FileNotFoundError, ValueError) as exc:
                 return self._failure(
                     OrionError.ERR_EVAL_FAILED,

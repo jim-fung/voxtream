@@ -246,6 +246,9 @@ class DepthAdapter:
         enable_orion: bool = False,
         ledger: CompileLedger | None = None,
         max_compiles: int = 3,
+        embeddings_path: Path | str | None = None,
+        audio_head_path: Path | str | None = None,
+        cfg_gamma: float = 3.0,
     ) -> None:
         self._mlx = mlx_adapter
         self._runner = orion_runner
@@ -254,6 +257,12 @@ class DepthAdapter:
         self._enable_orion = bool(enable_orion)
         self._ledger = ledger
         self._max_compiles = int(max_compiles)
+        # Real-token-recurrence inputs (ORX-005 baseline). When embeddings_path
+        # is supplied, frames are served via --recurrence; otherwise the adapter
+        # falls back to MLX (the legacy diagnostic loop cannot produce tokens).
+        self._embeddings_path = embeddings_path
+        self._audio_head_path = audio_head_path
+        self._cfg_gamma = float(cfg_gamma)
         self._frame_counter = 0
         # Probe once at construction. The probe is fail-closed: any failing
         # gate (platform, macOS version, missing binary/checkout) yields
@@ -368,11 +377,32 @@ class DepthAdapter:
             txn = DepthFrameTransaction(pre_frame)
             hidden_cond = _hidden_branch_from_current(current, branch=0)
             hidden_uncond = _hidden_branch_from_current(current, branch=1)
+            # Real-token recurrence mode (ORX-005): when an embeddings table is
+            # configured, request actual token production. The c0 sample is the
+            # semantic codebook-0 token sampled upstream; both CFG branches
+            # share it as the seed.
+            recurrence = self._embeddings_path is not None
+            c0_int: int | None = None
+            if recurrence:
+                try:
+                    import mlx.core as mx
+                    c0_int = int(c0_sample_mx.reshape(-1)[0].item())
+                except Exception:
+                    # Could not extract c0; cannot run recurrence this frame.
+                    return self._fallback_signal(
+                        pre_frame, reason="c0-extract-failed",
+                        failure=OrionError.ERR_EVAL_FAILED,
+                    )
             request = OrionDepthEvalRequest(
                 export_dir=self._export_dir,
                 hidden_cond=hidden_cond,
                 hidden_uncond=hidden_uncond,
                 max_compiles=self._max_compiles,
+                recurrence=recurrence,
+                c0_token=c0_int,
+                cfg_gamma=self._cfg_gamma,
+                embeddings_path=self._embeddings_path,
+                audio_head_path=self._audio_head_path,
             )
 
             t0 = time.perf_counter()
