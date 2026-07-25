@@ -53,8 +53,8 @@ but should only be lowered with an explicit matrix update recorded here.
 
 | Bound | Value | Source |
 |---|---|---|
-| Empirical compile limit per process | ~119 | maderix hardware benchmarking; confirmed on M4 Max |
-| Operational safety threshold | **90** | `COMPILE_THRESHOLD_DEFAULT`; `CompileLedger` fails closed (raises `CompileBudgetExhausted`) past this |
+| Empirical compile limit per process | **no practical limit on M5 Pro** (1000+ tested) | `tests/test_m5_compile_limit.m`; the ~119 limit was M4 Max, ~239 was M4 Pro |
+| Operational safety threshold | **90** | `COMPILE_THRESHOLD_DEFAULT`; `CompileLedger` fails closed (raises `CompileBudgetExhausted`) past this — kept as a defensive guard even on M5 |
 | Per-frame compile budget | 3 (default) | `OrionDepthAdapter(max_compiles_per_frame=3)`; forwarded to the worker as `--max-compile` |
 
 A worker approaching the threshold must be rotated (PRD §12 item 9), not
@@ -65,12 +65,15 @@ compile a structural error, not a silent overrun.
 
 - **Depth only.** Phone, temporal, and Mimi decode are NOT placed on Orion;
   any report claiming "all-ANE" execution is incorrect (PRD §3.1, §16.2).
-- **CFG ABI.** The frozen ABI is `orion.cfg.separate-eval/1.0` (ORX-100);
-  channel-packed (ORX-102) and sequence-packed (ORX-103) candidates are
-  compiler-qualified but not yet live-validated (Phase D).
-- **Latency.** The separate-CFG depth loop measured p99=70.8 ms, over the
-  60 ms depth allocation (Epic I, 2026-07-25). Orion may fall back to MLX on
-  frames that miss the budget until the packed-ABI optimization lands.
+- **CFG ABI.** The frozen ABI is `orion.cfg.sequence-pack/1.0` (ORX-105),
+  selected after separate-eval (`orion.cfg.separate-eval/1.0`, ORX-100) and
+  sequence-pack (ORX-103) candidates were benchmarked. Channel-packed
+  (ORX-102) is RETIRED — failed at the full depth-layer graph. Sequence-pack
+  passed all 5 gates on M5 Pro (parity max_abs=0.015625, p99=32.0 ms).
+- **Latency.** The sequence-packed depth loop measured p99=32.0 ms on M5 Pro,
+  comfortably under the 60 ms depth allocation (all 5 gates PASS; evidence
+  `benchmarks/orion-ane-seqpack-loop-evidence.json`). The earlier
+  separate-eval loop measured p99=70.8 ms (over budget) — seq-pack halved it.
 - **Subprocess worker.** The current worker (`OrionRunner`) is a per-frame
   subprocess; persistent-surface and in-process worker variants are future
   work (ORX-300 boundary reduction).
