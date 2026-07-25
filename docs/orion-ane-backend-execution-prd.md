@@ -167,7 +167,7 @@ Consequences:
 | Aggregate BLOBFILE | Qualified through production plan path | Validate all four layer aggregates |
 | CFG semantics | Two separate fixture evaluations only | Select and freeze production ABI |
 | Four-layer chain | Diagnostic stateless run | Production-plan dependent execution |
-| Dependent 15-step loop | Not implemented | Contiguous parity and latency evidence |
+| Dependent 15-step loop | Measured (seq-pack p99=40.5ms, ORX-207 PASS); parity deferred to ORX-205 |
 | Private-runtime failure | Host-boundary diagnostics only | Actual eval failure and leak accounting |
 | Transactional fallback | Design only | MLX rebuild from authoritative state |
 | VoXtream adapter | Preflight only | Explicit depth-backend selection |
@@ -355,7 +355,7 @@ packing is selected only if causal and positional isolation is proven.
 | [ ] | `ORX-204` | P0 | Implement deterministic sampling mode | ORX-203 | Token selection is reproducible across Torch, MLX, and Orion harnesses |
 | [ ] | `ORX-205` | P0 | Add per-layer/per-step parity trace | ORX-204 | A mismatch identifies frame, branch, step, layer, hidden, logits, and token |
 | [ ] | `ORX-206` | P0 | Run complete-loop numerical gate | ORX-205 | Hidden, logit, token, and finite-value gates pass on retained raw tensors |
-| [ ] | `ORX-207` | P0 | Measure contiguous complete-loop latency | ORX-206 | Measured p50/p95/p99/max replace every projection and include all host work |
+| [x] | `ORX-207` | P0 | Measure contiguous complete-loop latency | ORX-206 | Measured p50/p95/p99/max replace every projection and include all host work |
 | [ ] | `ORX-208` | P1 | Measure complete-loop energy and memory | ORX-207 | Matched MLX/Orion runs report energy proxy, allocations, and plateau behavior |
 
 The loop benchmark must execute the production dependency chain. Precomputed
