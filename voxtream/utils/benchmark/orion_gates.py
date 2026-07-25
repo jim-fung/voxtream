@@ -36,6 +36,9 @@ COMPATIBLE_ORION_SCHEMAS = {
     "voxtream.orion.g-diagnostic-index/1.0",
     "voxtream.orion.multichunk-probe/1.0",
 }
+# NOTE: depth-loop evidence schemas (voxtream.orion.depth-loop/1.1) live in
+# schema.py as COMPATIBLE_DEPTH_LOOP_SCHEMAS and are consumed by
+# validate_depth_loop_evidence() in evidence.py.  Do not duplicate them here.
 
 __all__ = [
     "COMPATIBLE_ORION_SCHEMAS",

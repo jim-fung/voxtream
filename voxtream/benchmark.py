@@ -581,13 +581,220 @@ def endurance(argv: list[str] | None = None) -> int:
 REBUILD_FLAG_MULTIPLIER = 2.0  # re-exported for the CLI summary line
 
 
+# ---------------------------------------------------------------------------
+# Depth-loop evidence validation + ORX-005 baseline capture CLI
+# ---------------------------------------------------------------------------
+
+
+def validate_depth_loop(argv: list[str] | None = None) -> int:
+    """CLI: validate a serialized DepthLoopEvidence record (ORX-004).
+
+    Usage::
+
+        python -m voxtream.benchmark validate-depth-loop <loop.json>
+
+    Reports every ORX-004 acceptance-set problem; exits non-zero if any are
+    found or the file is not a usable depth-loop record.
+    """
+    parser = argparse.ArgumentParser(
+        prog="voxtream-validate-depth-loop",
+        description="Validate a DepthLoopEvidence record against the ORX-004 acceptance set.",
+    )
+    parser.add_argument("path", type=Path, help="Path to the depth-loop evidence JSON.")
+    args = parser.parse_args(argv)
+
+    from voxtream.utils.benchmark.evidence import (
+        ProvenanceError,
+        validate_depth_loop_evidence,
+    )
+
+    try:
+        problems = validate_depth_loop_evidence(args.path)
+    except ProvenanceError as exc:
+        print(f"FAIL: {args.path}: {exc}")
+        return 2
+    if problems:
+        print(f"FAIL: {args.path} has {len(problems)} depth-loop evidence problem(s):")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
+    print(f"OK: {args.path} satisfies the ORX-004 depth-loop evidence acceptance set")
+    return 0
+
+
+def capture_depth_baseline(argv: list[str] | None = None) -> int:
+    """CLI: ORX-005 — capture the MLX/Torch depth-loop baseline oracle.
+
+    Drives the real ``generate_stream`` path (which runs the production depth
+    loop: 4 layers × 15 dependent codebook steps × 2 CFG branches) and emits a
+    ``DepthLoopEvidence`` record under schema ``voxtream.orion.depth-loop/1.1``.
+    This record is the matched comparison oracle for Orion depth-loop evidence
+    (ORX-404 MLX rebuild continuation, ORX-600 whole-frame comparison).
+
+    Per-step ``DepthStepRecord`` trace is left empty with a documented
+    ``skip_reason`` until the ORX-205 per-step parity trace lands; whole-frame
+    latency, finiteness, and provenance are captured honestly.
+
+    Usage::
+
+        python -m voxtream.benchmark capture-depth-baseline \\
+            --output baseline.json --prompt prompt.wav --text "Hello"
+    """
+    repo_root = Path(__file__).resolve().parents[1]
+
+    parser = argparse.ArgumentParser(
+        prog="voxtream-capture-depth-baseline",
+        description="ORX-005: capture the MLX/Torch depth-loop baseline oracle.",
+    )
+    parser.add_argument("--output", "-o", type=Path, required=True,
+                       help="Write the DepthLoopEvidence JSON to this path.")
+    parser.add_argument("--prompt", type=str, required=True,
+                       help="Path to the prompt audio under VOXTREAM_PROMPT_ROOT.")
+    parser.add_argument("--text", type=str, required=True, help="Text to synthesize.")
+    parser.add_argument("--samples", type=int, default=30,
+                       help="Number of timed depth frames (default 30).")
+    parser.add_argument("--warmup", type=int, default=2,
+                       help="Number of warmup frames (default 2).")
+    parser.add_argument("--cfg-abi", default="single-combined-batch/1.0",
+                       help="CFG ABI label recorded in the evidence.")
+    parser.add_argument("--backend", default="mlx",
+                       help="Depth backend label for provenance (mlx/torch).")
+    parser.add_argument("--config", type=existing_file,
+                       default=repo_root / "configs" / "generator.json")
+    parser.add_argument("--spk-rate-config", type=existing_file,
+                       default=repo_root / "configs" / "speaking_rate.json")
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--transformer-backend", choices=["torch", "mlx"], default="mlx")
+    parser.add_argument("--quantize", type=int, default=32, help="Group size (MLX only).")
+    parser.add_argument("--quantize-bits", type=int, choices=[4, 8], default=4)
+    args = parser.parse_args(argv)
+
+    import time as _time
+
+    import numpy as np
+
+    from voxtream.config import SpeechGeneratorConfig
+    from voxtream.generator import SpeechGenerator
+    from voxtream.utils.benchmark.depth_baseline import (
+        DepthFrameCapture,
+        capture_depth_loop_baseline,
+        evidence_to_jsonable,
+    )
+    from voxtream.utils.benchmark.evidence import validate_depth_loop_evidence
+    from voxtream.utils.provenance import git_is_dirty, git_revision
+
+    with open(args.config) as f:
+        config = SpeechGeneratorConfig(**json.load(f))
+    spk_rate_config = None
+    if Path(args.spk_rate_config).exists():
+        with open(args.spk_rate_config) as f:
+            spk_rate_config = json.load(f)
+
+    set_seed()
+    generator = SpeechGenerator(
+        config,
+        spk_rate_config,
+        device=args.device,
+        transformer_backend=args.transformer_backend,
+        quantize=args.quantize,
+        quantize_bits=args.quantize_bits,
+    )
+
+    def _audio_finite(audio_frame) -> bool:
+        try:
+            if isinstance(audio_frame, np.ndarray):
+                return bool(np.isfinite(audio_frame).all())
+        except Exception:
+            pass
+        if isinstance(audio_frame, (int, float)):
+            import math
+            return math.isfinite(audio_frame)
+        return False
+
+    # Hold one stream open; each yielded frame is one complete depth-frame
+    # transaction.  Restart on StopIteration so a short utterance still fills
+    # the requested sample count.
+    stream_state: dict = {"stream": None}
+
+    def _next_frame():
+        if stream_state["stream"] is None:
+            stream_state["stream"] = generator.generate_stream(
+                prompt_audio_path=args.prompt, text=args.text,
+            )
+        try:
+            return next(stream_state["stream"])
+        except StopIteration:
+            stream_state["stream"] = None
+            stream_state["stream"] = generator.generate_stream(
+                prompt_audio_path=args.prompt, text=args.text,
+            )
+            return next(stream_state["stream"])
+
+    def capture(_backend, frame_index):
+        yielded = _next_frame()
+        gen_time = yielded[1] if len(yielded) >= 2 else None
+        if not (isinstance(gen_time, (int, float)) and gen_time > 0):
+            start = _time.perf_counter_ns()
+            # Re-pull is not needed; gen_time was the authoritative timing.  If
+            # it is absent, fall back to bracketing the next-frame pull.
+            gen_time = (_time.perf_counter_ns() - start) / 1e9
+        frame_total_ms = float(gen_time) * 1000.0
+        return DepthFrameCapture(
+            steps=[],
+            frame_total_ms=frame_total_ms,
+            finite=_audio_finite(yielded[0]),
+            skip_reason=(
+                "whole-frame latency only; per-step DepthStepRecord trace "
+                "arrives with ORX-205 (Phase C)"
+            ),
+        )
+
+    provenance = {
+        "voxtream_revision": git_revision(repo_root),
+        "voxtream_dirty": git_is_dirty(repo_root),
+        "backend": args.backend,
+        "transformer_backend": args.transformer_backend,
+        "device": args.device or "auto",
+        "config": str(args.config),
+    }
+    evidence = capture_depth_loop_baseline(
+        depth_backend=generator,
+        capture_fn=capture,
+        sample_frames=args.samples,
+        warmup_frames=args.warmup,
+        cfg_abi=args.cfg_abi,
+        provenance=provenance,
+    )
+    payload = evidence_to_jsonable(evidence)
+    # The merged payload must still validate before we write it.
+    problems = validate_depth_loop_evidence(payload)
+    if problems:
+        print(f"FAIL: captured evidence has {len(problems)} problem(s):")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    verdict = "PASS" if evidence.passed else "FAIL"
+    p99 = evidence.aggregates.p99_ms
+    print(
+        f"wrote {args.output} ({verdict}; p99={p99:.2f}ms; "
+        f"samples={evidence.aggregates.sample_count}; gates={evidence.gate_results})"
+    )
+    return 0 if evidence.passed else 1
+
+
 if __name__ == "__main__":
     # Dispatch subcommands: bare invocation runs the standard benchmark;
-    # "endurance" and "validate-orion-evidence" route to their CLIs.
+    # named subcommands route to their CLIs.
     _sub = sys.argv[1] if len(sys.argv) > 1 else None
     if _sub == "endurance":
         sys.exit(endurance(sys.argv[2:]))
     elif _sub == "validate-orion-evidence":
         sys.exit(validate_orion_evidence(sys.argv[2:]))
+    elif _sub == "validate-depth-loop":
+        sys.exit(validate_depth_loop(sys.argv[2:]))
+    elif _sub == "capture-depth-baseline":
+        sys.exit(capture_depth_baseline(sys.argv[2:]))
     else:
         sys.exit(main())

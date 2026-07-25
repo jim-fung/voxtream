@@ -16,6 +16,8 @@ from voxtream.utils.benchmark.evidence import (
     freeze_voxtream_baseline,
     get_thermal_protocol,
     provenance_from_manifest,
+    validate_depth_loop_evidence,
+    validate_orion_chain_result,
     validate_result_provenance,
     ProvenanceError,
 )
@@ -65,6 +67,7 @@ __all__ = [
     "THERMAL_PROTOCOLS",
     "ThermalProtocol",
     "ThermalSample",
+    "capture_depth_loop_baseline",
     "freeze_full_baseline",
     "freeze_orion_revision",
     "freeze_voxtream_baseline",
@@ -73,14 +76,25 @@ __all__ = [
     "result_to_dict",
     "result_to_json",
     "run_benchmark",
+    "validate_depth_loop_evidence",
+    "validate_orion_chain_result",
     "validate_result_provenance",
 ]
 
 
 def __getattr__(name: str):
-    """Lazy-import run_benchmark to avoid pulling torch at package import."""
+    """Lazy-import torch-dependent modules to keep package import light.
+
+    ``run_benchmark`` and ``capture_depth_loop_baseline`` pull torch/mlx/moshi
+    transitively; everything else is dependency-free so the package imports in
+    any CI environment.
+    """
     if name == "run_benchmark":
         from voxtream.utils.benchmark.runner import run_benchmark
 
         return run_benchmark
+    if name == "capture_depth_loop_baseline":
+        from voxtream.utils.benchmark.depth_baseline import capture_depth_loop_baseline
+
+        return capture_depth_loop_baseline
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
