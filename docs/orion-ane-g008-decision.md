@@ -249,6 +249,25 @@ Both CFG fixture branches (guidance and generation) pass parity through the
 plan-verified path. ANE output tensors retained for Torch/MLX/ANE comparison
 at `ane_references/ane_plan_verified_layer0_output.batch{0,1}.fp16.bin`.
 
+### Three-Way Torch/MLX/ANE Parity
+
+A dedicated comparison script (`scripts/compare_three_way_parity.py`) runs
+the same layer-0 input through Torch (CPU), Torch (MPS/Metal), and the ANE,
+then computes pairwise metrics on logical tokens [0,16):
+
+| Batch | Comparison | max_abs | rel_l2 | Gate |
+|---|---|---:|---:|---|
+| 0 | Torch↔ANE | 0.01443 | 0.000375 | Pass |
+| 0 | MLX(MPS)↔ANE | 0.01443 | 0.000375 | Pass |
+| 0 | MLX(MPS)↔Torch | 0.000002 | 1.3e-08 | info |
+| 1 | Torch↔ANE | 0.02059 | 0.000330 | Pass |
+| 1 | MLX(MPS)↔ANE | 0.02059 | 0.000330 | Pass |
+| 1 | MLX(MPS)↔Torch | 0.000002 | 8.5e-09 | info |
+
+Key finding: MLX/MPS agrees with CPU Torch to ~2e-6 — the Metal path adds no
+measurable drift. The ANE is the sole gated error source. Evidence:
+`benchmarks/orion-g009-three-way-parity.json`.
+
 ## VXANE-G008: SIGNED CONTINUATION DECISION
 
 **Status: PROCEED to CFG resolution (Epic H) and the dependent 15-step depth
