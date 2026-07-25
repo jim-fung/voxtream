@@ -20,6 +20,7 @@ from voxtream.backends.orion.blobs import (
     ORION_ANE_SEQ,
     export_aggregate_depth_blobs,
     export_depth_blobs,
+    validate_aggregate_blob,
     validate_depth_blobs,
 )
 from voxtream.backends.orion.fixtures import (
@@ -280,9 +281,12 @@ def export_depth_artifacts(
         np.savez(staging_dir / LAYER_REFERENCE_ARCHIVE, **layer_references)
         ane_references = _write_ane_references(staging_dir, layer_references)
         blob_manifest_path = export_depth_blobs(weight_arrays, staging_dir)
-        aggregate_manifest_path, aggregate_manifest = export_aggregate_depth_blobs(
-            weight_arrays, staging_dir, layer=0
-        )
+        aggregate_layers: list[tuple[Path, Any]] = []
+        for layer in range(DEPTH_SPEC.num_layers):
+            layer_manifest_path, layer_aggregate = export_aggregate_depth_blobs(
+                weight_arrays, staging_dir, layer=layer
+            )
+            aggregate_layers.append((layer_manifest_path, layer_aggregate))
 
         voxtream_root = Path(__file__).resolve().parents[3]
         source = {
@@ -362,18 +366,41 @@ def export_depth_artifacts(
                 "sha256": sha256_file(blob_manifest_path),
             },
             "aggregate_blob_export": {
+                # Legacy layer-0 record kept verbatim for backward
+                # compatibility with the G009 evidence and existing readers.
                 "manifest": str(
-                    aggregate_manifest_path.relative_to(staging_dir)
+                    aggregate_layers[0][0].relative_to(staging_dir)
                 ),
-                "blob": f"weights/layer0_aggregate.blob",
-                "sha256": aggregate_manifest.sha256,
-                "schema_version": aggregate_manifest.schema_version,
-                "total_payload_bytes": aggregate_manifest.total_payload_bytes,
+                "blob": "weights/layer0_aggregate.blob",
+                "sha256": aggregate_layers[0][1].sha256,
+                "schema_version": aggregate_layers[0][1].schema_version,
+                "total_payload_bytes": aggregate_layers[0][1].total_payload_bytes,
+                # ORX-003: full per-layer inventory covering all four depth
+                # layers (0..num_layers-1).  Each entry records the aggregate
+                # BLOBFILE path, its sidecar manifest, file-level sha256,
+                # schema version, summed payload bytes, and chunk count
+                # (9 weights + 7 constants = 16 chunks per layer).
+                "layers": [
+                    {
+                        "layer": layer,
+                        "blob": f"weights/layer{layer}_aggregate.blob",
+                        "manifest": str(manifest_path.relative_to(staging_dir)),
+                        "sha256": aggregate_manifest.sha256,
+                        "schema_version": aggregate_manifest.schema_version,
+                        "total_payload_bytes": aggregate_manifest.total_payload_bytes,
+                        "chunk_count": len(aggregate_manifest.chunks),
+                    }
+                    for layer, (
+                        manifest_path,
+                        aggregate_manifest,
+                    ) in enumerate(aggregate_layers)
+                ],
             },
         }
         manifest["identity_sha256"] = _manifest_identity(manifest)
         manifest_path = staging_dir / MANIFEST_NAME
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        validate_all_layer_aggregates(staging_dir)
         validate_depth_export_references(manifest_path)
         staging_dir.replace(output_dir)
         return output_dir / MANIFEST_NAME
@@ -525,6 +552,95 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
     finally:
         for archive in archives.values():
             archive.close()
+
+
+def validate_all_layer_aggregates(export_dir: Path | str) -> None:
+    """ORX-003: validate every per-layer aggregate BLOBFILE in an export dir.
+
+    Confirms all four depth layers (0..num_layers-1) have an aggregate
+    BLOBFILE on disk, re-reads each via ``read_multi_chunk_blob`` (called
+    internally by ``validate_aggregate_blob``), re-hashes the file and every
+    chunk, checks non-overlapping chunk layout, and cross-checks the chunk
+    count, payload bytes, and file-level sha256 against both the depth export
+    manifest and the per-layer sidecar manifest.
+
+    This is compile-free numpy weight packing + hashing only; it never touches
+    the ANE compiler.
+    """
+    export_dir = Path(export_dir).resolve()
+    manifest = load_depth_export_manifest(export_dir / MANIFEST_NAME)
+    aggregate_section = manifest.get("aggregate_blob_export")
+    if not isinstance(aggregate_section, dict):
+        raise ValueError("depth export lacks an aggregate_blob_export section")
+    layers = aggregate_section.get("layers")
+    if not isinstance(layers, list) or len(layers) != DEPTH_SPEC.num_layers:
+        raise ValueError(
+            f"aggregate_blob_export must list {DEPTH_SPEC.num_layers} layer aggregates"
+        )
+    if {entry.get("layer") for entry in layers} != set(range(DEPTH_SPEC.num_layers)):
+        raise ValueError(
+            "aggregate_blob_export layers must cover layers 0..num_layers-1 exactly once"
+        )
+    for entry in layers:
+        layer = entry.get("layer")
+        if not isinstance(layer, int) or layer not in range(DEPTH_SPEC.num_layers):
+            raise ValueError(f"aggregate_blob_export has an invalid layer index: {layer!r}")
+        blob_rel = entry.get("blob")
+        manifest_rel = entry.get("manifest")
+        if not isinstance(blob_rel, str) or not isinstance(manifest_rel, str):
+            raise ValueError(f"aggregate_blob_export layer {layer} record is invalid")
+        blob_path = (export_dir / blob_rel).resolve()
+        layer_manifest_path = (export_dir / manifest_rel).resolve()
+        if (
+            export_dir not in blob_path.parents
+            or export_dir not in layer_manifest_path.parents
+        ):
+            raise ValueError(f"aggregate layer {layer} path escapes the export directory")
+        if not blob_path.is_file():
+            raise ValueError(f"aggregate layer {layer} BLOBFILE is unavailable: {blob_rel}")
+        if not layer_manifest_path.is_file():
+            raise ValueError(
+                f"aggregate layer {layer} manifest is unavailable: {manifest_rel}"
+            )
+        layer_manifest = _load_json(layer_manifest_path)
+        # Re-read, re-hash, check contiguity and non-overlapping layout.
+        validate_aggregate_blob(blob_path, layer_manifest)
+        # Cross-check against the depth export manifest's recorded entry.
+        if entry.get("sha256") != layer_manifest.get("sha256"):
+            raise ValueError(f"aggregate layer {layer} file hash mismatch")
+        if entry.get("total_payload_bytes") != layer_manifest.get("total_payload_bytes"):
+            raise ValueError(f"aggregate layer {layer} payload size mismatch")
+        expected_chunk_count = len(layer_manifest.get("chunks", []))
+        if expected_chunk_count == 0:
+            raise ValueError(f"aggregate layer {layer} has no chunks")
+        if entry.get("chunk_count") != expected_chunk_count:
+            raise ValueError(f"aggregate layer {layer} chunk count mismatch")
+
+
+def regenerate_layer_aggregates(export_dir: Path | str) -> list[Path]:
+    """Rebuild all four per-layer aggregate BLOBFILEs from a depth export.
+
+    ORX-003 utility: given an existing export directory containing
+    ``depth_weights.npz`` (e.g. ``benchmarks/orion-depth-export-v16/``), rebuild
+    ``weights/layer{0..3}_aggregate.blob`` and their sidecar manifests in place.
+    This is compile-free numpy weight packing + hashing only; it does not touch
+    the ANE compiler and does not mutate ``depth_export.manifest.json``.
+
+    Returns the four aggregate sidecar manifest paths in layer order.
+    """
+    export_dir = Path(export_dir).resolve()
+    weights_archive = np.load(export_dir / WEIGHTS_ARCHIVE)
+    try:
+        weight_arrays = {key: weights_archive[key] for key in weights_archive.files}
+    finally:
+        weights_archive.close()
+    manifest_paths: list[Path] = []
+    for layer in range(DEPTH_SPEC.num_layers):
+        manifest_path, _ = export_aggregate_depth_blobs(
+            weight_arrays, export_dir, layer=layer
+        )
+        manifest_paths.append(manifest_path)
+    return manifest_paths
 
 
 def validate_depth_export_references(
