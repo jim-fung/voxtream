@@ -12,12 +12,33 @@
   "failure_stage" : null,
   "finite" : true,
   "frame_budget_ms" : 80,
-  "frame_margin_ms" : 39.542842083333333,
+  "frame_margin_ms" : 47.973806666666668,
   "iterations_per_sample" : 15,
   "layers" : 4,
   "margin_target_ms" : 20,
   "operating_system" : "Version 27.0 (Build 26A5378n)",
   "packed_seq" : 64,
+  "parity_passed" : true,
+  "parity_results" : [
+    {
+      "batch" : 0,
+      "comparison_scope" : "seqpack-slots[0,32)-vs-packed_layer_0_output.batch0",
+      "max_abs" : 0.015625,
+      "max_abs_gate" : 0.029999999999999999,
+      "passed" : true,
+      "relative_l2" : 0.00042060642651886522,
+      "relative_l2_gate" : 0.0050000000000000001
+    },
+    {
+      "batch" : 1,
+      "comparison_scope" : "seqpack-slots[32,64)-vs-packed_layer_0_output.batch1",
+      "max_abs" : 0.015625,
+      "max_abs_gate" : 0.029999999999999999,
+      "passed" : true,
+      "relative_l2" : 0.0003838174403223387,
+      "relative_l2_gate" : 0.0050000000000000001
+    }
+  ],
   "passed" : true,
   "schema" : "orion.voxtream.depth-loop-result\/1.0",
   "timing" : {
@@ -25,12 +46,12 @@
     "evals_per_step" : 5,
     "full_loop" : {
       "count" : 30,
-      "max_ms" : 41.009958333333337,
-      "mean_ms" : 35.166795833333339,
-      "min_ms" : 30.610458333333334,
-      "p50_ms" : 37.162687500000004,
-      "p95_ms" : 38.947975,
-      "p99_ms" : 40.457157916666667
+      "max_ms" : 32.068291666666667,
+      "mean_ms" : 31.601033333333337,
+      "min_ms" : 30.754458333333332,
+      "p50_ms" : 31.672062500000003,
+      "p95_ms" : 31.907787499999998,
+      "p99_ms" : 32.026193333333332
     },
     "inter_layer_transfer" : "iosurface-pipe-no-host-roundtrip",
     "packed_seq" : 64,
