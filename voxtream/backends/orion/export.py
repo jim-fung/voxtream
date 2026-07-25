@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from dataclasses import fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -35,7 +35,8 @@ from voxtream.utils.provenance import (
 )
 
 
-SCHEMA_VERSION = "voxtream.orion.depth-export/1.4"
+SCHEMA_VERSION = "voxtream.orion.depth-export/1.5"
+PREVIOUS_SCHEMA_VERSION = "voxtream.orion.depth-export/1.4"
 LEGACY_SCHEMA_VERSION = "voxtream.orion.depth-export/1.0"
 WEIGHTS_ARCHIVE = "depth_weights.npz"
 REFERENCE_ARCHIVE = "depth_reference.npz"
@@ -190,24 +191,28 @@ def _write_ane_references(
     reference_dir = output_dir / ANE_REFERENCE_DIR
     reference_dir.mkdir()
     names = [
+        "packed_hidden",
         *(f"packed_layer_{layer}_output" for layer in range(DEPTH_SPEC.num_layers)),
         "packed_final_norm_output",
     ]
     records: list[dict[str, Any]] = []
     for name in names:
-        array = np.asarray(layer_references[name][0], dtype=np.dtype("<f2"))
-        path = reference_dir / f"{name}.batch0.fp16.bin"
-        path.write_bytes(np.ascontiguousarray(array).tobytes())
-        records.append(
-            {
-                "name": name,
-                "batch_index": 0,
-                "path": str(path.relative_to(output_dir)),
-                "dtype": "float16-little-endian",
-                "shape": list(array.shape),
-                "sha256": sha256_file(path),
-            }
-        )
+        for batch_index in range(2):
+            array = np.asarray(
+                layer_references[name][batch_index], dtype=np.dtype("<f2")
+            )
+            path = reference_dir / f"{name}.batch{batch_index}.fp16.bin"
+            path.write_bytes(np.ascontiguousarray(array).tobytes())
+            records.append(
+                {
+                    "name": name,
+                    "batch_index": batch_index,
+                    "path": str(path.relative_to(output_dir)),
+                    "dtype": "float16-little-endian",
+                    "shape": list(array.shape),
+                    "sha256": sha256_file(path),
+                }
+            )
     return records
 
 
@@ -379,9 +384,11 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
     schema_version = manifest.get("schema_version")
     if schema_version not in {
         SCHEMA_VERSION,
+        PREVIOUS_SCHEMA_VERSION,
         LEGACY_SCHEMA_VERSION,
     }:
         raise ValueError("unsupported depth export manifest schema")
+    has_layer_references = schema_version in {SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION}
     if manifest.get("identity_sha256") != _manifest_identity(manifest):
         raise ValueError("depth export manifest identity hash mismatch")
     expected_contract = {
@@ -395,10 +402,10 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
         "decode_bucket": DECODE_BUCKET,
         "source_dtype": "float32",
     }
-    if schema_version == SCHEMA_VERSION:
+    if has_layer_references:
         expected_contract["execution_sequence_tokens"] = ORION_ANE_SEQ
     blob_export = manifest.get("blob_export")
-    if schema_version == SCHEMA_VERSION and blob_export is None:
+    if has_layer_references and blob_export is None:
         raise ValueError("depth export lacks required BLOBFILE artifacts")
     if manifest.get("depth_contract") != expected_contract:
         raise ValueError("depth export contract is incompatible with Orion bucket 16")
@@ -414,7 +421,7 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
         WEIGHTS_ARCHIVE: np.load(manifest_path.parent / WEIGHTS_ARCHIVE),
         REFERENCE_ARCHIVE: np.load(manifest_path.parent / REFERENCE_ARCHIVE),
     }
-    if schema_version == SCHEMA_VERSION:
+    if has_layer_references:
         archives[LAYER_REFERENCE_ARCHIVE] = np.load(
             manifest_path.parent / LAYER_REFERENCE_ARCHIVE
         )
@@ -446,39 +453,18 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
                 manifest_path.parent / BLOB_MANIFEST_NAME,
                 source_weights=archives[WEIGHTS_ARCHIVE],
             )
-        if schema_version == SCHEMA_VERSION:
-            ane_references = manifest.get("ane_references")
-            expected_names = {
-                *(f"packed_layer_{layer}_output" for layer in range(DEPTH_SPEC.num_layers)),
-                "packed_final_norm_output",
-            }
-            if not isinstance(ane_references, list) or {
-                record.get("name") for record in ane_references
-                if isinstance(record, dict)
-            } != expected_names:
-                raise ValueError("depth export ANE reference inventory is invalid")
-            for record in ane_references:
-                name = record["name"]
-                expected_array = np.asarray(
-                    archives[LAYER_REFERENCE_ARCHIVE][name][0],
-                    dtype=np.dtype("<f2"),
-                )
-                target = (manifest_path.parent / record.get("path", "")).resolve()
-                if (
-                    manifest_path.parent not in target.parents
-                    or not target.is_file()
-                    or record.get("batch_index") != 0
-                    or record.get("dtype") != "float16-little-endian"
-                    or record.get("shape") != list(expected_array.shape)
-                    or sha256_file(target) != record.get("sha256")
-                    or target.read_bytes() != np.ascontiguousarray(expected_array).tobytes()
-                ):
-                    raise ValueError(f"depth export ANE reference is invalid: {name}")
+        if has_layer_references:
+            _validate_ane_references(
+                manifest.get("ane_references"),
+                archives[LAYER_REFERENCE_ARCHIVE],
+                manifest_path.parent,
+                schema_version,
+            )
 
         references = manifest.get("references")
         if not isinstance(references, dict) or references.get("archive") != REFERENCE_ARCHIVE:
             raise ValueError("depth export reference archive declaration is invalid")
-        if schema_version == SCHEMA_VERSION and (
+        if has_layer_references and (
             references.get("execution_contract") != "torch-kv-cache-decoder-only"
             or references.get("orion_consumable") is not False
         ):
@@ -517,7 +503,7 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
             raise ValueError("depth reference tensor diverges from frozen fixture: next_positions")
         if not np.array_equal(archives[REFERENCE_ARCHIVE]["next_mask"], expected_next_mask):
             raise ValueError("depth reference tensor diverges from frozen fixture: next_mask")
-        if schema_version == SCHEMA_VERSION:
+        if has_layer_references:
             _validate_layer_references(
                 manifest.get("layer_references"),
                 archives[LAYER_REFERENCE_ARCHIVE],
@@ -569,7 +555,7 @@ def validate_depth_export_references(
             )
         _assert_reference_close("prefix_output", prefix_output.numpy(), reference["prefix_output"], atol, rtol)
         _assert_reference_close("cached_output", cached_output.numpy(), reference["cached_output"], atol, rtol)
-    if manifest.get("schema_version") == SCHEMA_VERSION:
+    if manifest.get("schema_version") in {SCHEMA_VERSION, PREVIOUS_SCHEMA_VERSION}:
         _prepare_stateless_layer_replay(model)
         with np.load(manifest_path.parent / LAYER_REFERENCE_ARCHIVE) as reference:
             current = torch.from_numpy(reference["hidden"])
@@ -625,6 +611,61 @@ def _validate_recorded_array(archive, key: str | None, record: dict[str, Any]) -
         raise ValueError(f"archived tensor must be finite: {key}")
     if _array_sha256(array) != record.get("sha256"):
         raise ValueError(f"archived tensor hash mismatch: {key}")
+
+
+def _validate_ane_references(
+    records: Any, archive, export_dir: Path, schema_version: str
+) -> None:
+    names = {
+        *(f"packed_layer_{layer}_output" for layer in range(DEPTH_SPEC.num_layers)),
+        "packed_final_norm_output",
+    }
+    batches = (0,)
+    if schema_version == SCHEMA_VERSION:
+        names.add("packed_hidden")
+        batches = (0, 1)
+    expected_inventory = {(name, batch) for name in names for batch in batches}
+    if not isinstance(records, list) or len(records) != len(expected_inventory):
+        raise ValueError("depth export ANE reference inventory is invalid")
+
+    inventory: set[tuple[str, int]] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("depth export ANE reference inventory is invalid")
+        name = record.get("name")
+        batch = record.get("batch_index")
+        if (
+            not isinstance(name, str)
+            or name not in names
+            or type(batch) is not int
+            or batch not in batches
+        ):
+            raise ValueError("depth export ANE reference inventory is invalid")
+        key = (name, batch)
+        if key in inventory:
+            raise ValueError("depth export ANE reference inventory is invalid")
+        inventory.add(key)
+        canonical_path = f"{ANE_REFERENCE_DIR}/{name}.batch{batch}.fp16.bin"
+        if record.get("path") != canonical_path:
+            raise ValueError(f"depth export ANE reference path is invalid: {name}")
+    if inventory != expected_inventory:
+        raise ValueError("depth export ANE reference inventory is invalid")
+
+    export_dir = export_dir.resolve()
+    for record in records:
+        name = record["name"]
+        batch = record["batch_index"]
+        expected_array = np.asarray(archive[name][batch], dtype=np.dtype("<f2"))
+        target = (export_dir / record["path"]).resolve()
+        if (
+            export_dir not in target.parents
+            or not target.is_file()
+            or record.get("dtype") != "float16-little-endian"
+            or record.get("shape") != list(expected_array.shape)
+            or sha256_file(target) != record.get("sha256")
+            or target.read_bytes() != np.ascontiguousarray(expected_array).tobytes()
+        ):
+            raise ValueError(f"depth export ANE reference is invalid: {name}")
 
 
 def _validate_reference_shapes(archive, prefix_tokens: int) -> None:

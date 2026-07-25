@@ -23,12 +23,14 @@ from voxtream.backends.orion.export import (
     LAYER_REFERENCE_ARRAY_NAMES,
     MANIFEST_NAME,
     LEGACY_SCHEMA_VERSION,
+    PREVIOUS_SCHEMA_VERSION,
     REFERENCE_ARCHIVE,
     REFERENCE_ARRAY_NAMES,
     SCHEMA_VERSION,
     WEIGHTS_ARCHIVE,
     _array_sha256,
     _manifest_identity,
+    _validate_ane_references,
     _validate_layer_references,
     validate_depth_export_manifest,
 )
@@ -156,6 +158,112 @@ def test_previous_manifest_schema_is_not_accepted_as_current(tmp_path):
     _write_manifest(path, manifest)
     with pytest.raises(ValueError, match="unsupported"):
         validate_depth_export_manifest(path)
+
+
+def _ane_fixture(tmp_path, schema_version=SCHEMA_VERSION):
+    arrays = _build_valid_layer_arrays("prefix-8-guided-step0")
+    archive_path = tmp_path / LAYER_REFERENCE_ARCHIVE
+    np.savez(archive_path, **arrays)
+    names = [
+        *(f"packed_layer_{layer}_output" for layer in range(DEPTH_SPEC.num_layers)),
+        "packed_final_norm_output",
+    ]
+    batches = range(1)
+    if schema_version == SCHEMA_VERSION:
+        names.insert(0, "packed_hidden")
+        batches = range(2)
+    reference_dir = tmp_path / orion_export.ANE_REFERENCE_DIR
+    reference_dir.mkdir()
+    records = []
+    for name in names:
+        for batch in batches:
+            data = np.ascontiguousarray(
+                np.asarray(arrays[name][batch], dtype=np.dtype("<f2"))
+            ).tobytes()
+            relative_path = f"ane_references/{name}.batch{batch}.fp16.bin"
+            target = tmp_path / relative_path
+            target.write_bytes(data)
+            records.append(
+                {
+                    "name": name,
+                    "batch_index": batch,
+                    "path": relative_path,
+                    "dtype": "float16-little-endian",
+                    "shape": list(arrays[name][batch].shape),
+                    "sha256": orion_export.sha256_file(target),
+                }
+            )
+    return archive_path, records
+
+
+def _validate_ane_fixture(tmp_path, archive_path, records, schema_version=SCHEMA_VERSION):
+    with np.load(archive_path) as archive:
+        _validate_ane_references(records, archive, tmp_path, schema_version)
+
+
+def test_current_ane_reference_inventory_is_valid(tmp_path):
+    archive_path, records = _ane_fixture(tmp_path)
+    _validate_ane_fixture(tmp_path, archive_path, records)
+
+
+def test_previous_schema_ane_reference_inventory_is_compatible(tmp_path):
+    archive_path, records = _ane_fixture(tmp_path, PREVIOUS_SCHEMA_VERSION)
+    assert all(record["batch_index"] == 0 for record in records)
+    assert all(record["name"] != "packed_hidden" for record in records)
+    _validate_ane_fixture(tmp_path, archive_path, records, PREVIOUS_SCHEMA_VERSION)
+
+
+@pytest.mark.parametrize("replacement", [None, "not-a-record"])
+def test_current_ane_reference_rejects_malformed_record(tmp_path, replacement):
+    archive_path, records = _ane_fixture(tmp_path)
+    records[0] = replacement
+    with pytest.raises(ValueError, match="inventory"):
+        _validate_ane_fixture(tmp_path, archive_path, records)
+
+
+def test_current_ane_reference_rejects_duplicate(tmp_path):
+    archive_path, records = _ane_fixture(tmp_path)
+    records[-1] = dict(records[0])
+    with pytest.raises(ValueError, match="inventory"):
+        _validate_ane_fixture(tmp_path, archive_path, records)
+
+
+@pytest.mark.parametrize("batch", [True, False, 2, -1, "0", 0.0])
+def test_current_ane_reference_rejects_invalid_batch_before_indexing(tmp_path, batch):
+    archive_path, records = _ane_fixture(tmp_path)
+    records[0]["batch_index"] = batch
+    with pytest.raises(ValueError, match="inventory"):
+        _validate_ane_fixture(tmp_path, archive_path, records)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/tmp/packed_hidden.batch0.fp16.bin",
+        "ane_references/../packed_hidden.batch0.fp16.bin",
+        "ane_references/./packed_hidden.batch0.fp16.bin",
+        "ane_references//packed_hidden.batch0.fp16.bin",
+        "packed_hidden.batch0.fp16.bin",
+    ],
+)
+def test_current_ane_reference_rejects_noncanonical_path(tmp_path, path):
+    archive_path, records = _ane_fixture(tmp_path)
+    records[0]["path"] = path
+    with pytest.raises(ValueError, match="path is invalid"):
+        _validate_ane_fixture(tmp_path, archive_path, records)
+
+
+@pytest.mark.parametrize("mismatch", ["hash", "content"])
+def test_current_ane_reference_rejects_hash_or_content_mismatch(tmp_path, mismatch):
+    archive_path, records = _ane_fixture(tmp_path)
+    target = tmp_path / records[0]["path"]
+    if mismatch == "hash":
+        records[0]["sha256"] = "0" * 64
+    else:
+        target.write_bytes(b"corrupt")
+        records[0]["sha256"] = orion_export.sha256_file(target)
+    with pytest.raises(ValueError, match="ANE reference is invalid"):
+        _validate_ane_fixture(tmp_path, archive_path, records)
 
 
 def test_validate_depth_export_manifest_rejects_modified_source(tmp_path):
@@ -438,6 +546,23 @@ def test_stateless_layer_replay_resets_decoder_caches():
     model = type("Model", (), {"dep_former": DepthFormer()})()
     orion_export._prepare_stateless_layer_replay(model)
     assert model.dep_former.reset_count == 1
+
+
+def test_ane_reference_export_covers_both_batch_entries(tmp_path):
+    arrays = _build_valid_layer_arrays("prefix-8-guided-step0")
+    records = orion_export._write_ane_references(tmp_path, arrays)
+    assert len(records) == 2 * (DEPTH_SPEC.num_layers + 2)
+    assert {(record["name"], record["batch_index"]) for record in records} == {
+        *(("packed_hidden", batch) for batch in range(2)),
+        *((f"packed_layer_{layer}_output", batch) for layer in range(DEPTH_SPEC.num_layers) for batch in range(2)),
+        *(("packed_final_norm_output", batch) for batch in range(2)),
+    }
+    for record in records:
+        path = tmp_path / record["path"]
+        expected = np.asarray(
+            arrays[record["name"]][record["batch_index"]], dtype=np.dtype("<f2")
+        )
+        assert path.read_bytes() == np.ascontiguousarray(expected).tobytes()
 
 
 def _build_valid_layer_arrays(scenario):
