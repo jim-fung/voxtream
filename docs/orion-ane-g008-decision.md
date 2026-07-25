@@ -100,3 +100,38 @@ Resume only with a materially lower-evaluation-count graph, then rerun:
    synchronization, unpacking, and raw samples;
 3. private-runtime failure injection plus leak/resource accounting;
 4. a clean-revision, signed `VXANE-G008` decision.
+
+## Multi-Chunk BLOBFILE Reopening Probe
+
+On 2026-07-25, one strictly bounded compiler-format probe tested whether the
+observed M5 restriction applies to physical BLOBFILEs rather than referenced
+tensor arrays. A synthetic aggregate file contained two distinct 1024x1024
+FP16 tensors, each with its own 64-byte chunk header. A dependent Wq-then-Wo
+graph referenced the two chunks at offsets 64 and 2,097,280.
+
+The probe was run twice in separate processes, consuming ten fresh private
+compiler attempts in total. Both runs produced the same result:
+
+- the aggregate two-weight graph compiled, loaded, and evaluated;
+- independently scaling the Wq chunk changed the output by max abs 0.16674805;
+- independently scaling the Wo chunk changed the output by max abs 0.16699219;
+- aggregate execution matched two ordinary one-weight control programs exactly
+  at the FP16 readback boundary (`max_abs = 0`);
+- each run used exactly five successful private compilations.
+
+This supports the narrow hypothesis that multiple distinct large tensors are
+accepted when they share one physical BLOBFILE and use distinct chunk offsets.
+It does not qualify a production format: the normal exporter, binding-plan
+schema, BLOB validator, and runtime still enforce one tensor per file at offset
+64. The test used raw MIL and the legacy compile path specifically to avoid
+changing those contracts before feasibility was known.
+
+The positive probe reopens only a fused complete-layer compiler experiment.
+It does not reverse the archive decision for the 15-program decomposition and
+does not unblock Epics H or I. The next gate is one aggregate complete-layer
+artifact with no more than two or three ANE evaluations per layer, followed by
+finite output, numerical parity, and contiguous timing. Failure at that gate
+closes Orion depth inference and retains MLX.
+
+Probe provenance and limitations are recorded in
+`benchmarks/orion-ane-multichunk-probe.json`.
