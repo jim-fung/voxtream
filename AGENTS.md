@@ -79,7 +79,11 @@ The Orion direct-ANE runtime lives at `/Users/dekal/tooling/Orion` and is fully 
 - **Compile budget:** tracked via `orion_compile_count()` (`core/ane_runtime.m`). The empirical limit is ~119 compilations; the PRD safety threshold is 90/process. As of 2026-07-25, 8 of 10 bounded diagnostic attempts were consumed.
 - **Plan-verified compile path:** `compiler/binding_plan.h` defines `OrionBindingPlan` with `OrionBindingPlanWeight` entries that already carry `offset` and `path` fields — multi-chunk aggregate BLOBFILEs are natively representable. Use `orion_binding_plan_generate` → `orion_binding_plan_validate_finalized` → `orion_compile_mil` for the production path.
 - **Legacy compile path (diagnostic only):** the aggregate-layer probe (`tests/test_voxtream_aggregate_layer_ane.m`) bypasses plan validation via raw `wdict()` + `rewrite_blob_refs()`. This is the diagnostic format the G009 contract is meant to replace.
-- **VoXtream-specific tests:** `tests/test_voxtream_depth_ane.m`, `test_voxtream_depth_chain_ane.m`, `test_voxtream_multichunk_blob_ane.m`, `test_voxtream_aggregate_layer_ane.m`. Each consumes ANE compile budget.
+- **VoXtream-specific tests:** `tests/test_voxtream_depth_ane.m`, `test_voxtream_depth_chain_ane.m`, `test_voxtream_multichunk_blob_ane.m`, `test_voxtream_aggregate_layer_ane.m`, `test_voxtream_aggregate_plan_verified.m` (G009 production path), `test_voxtream_g008_failure_injection.m` (G008 reliability), `test_voxtream_depth_loop_ane.m` (Epic I depth loop). Each consumes ANE compile budget except the failure-injection test (zero-compile mode).
+
+### Epic I depth loop result (2026-07-25): SEPARATE-CFG FAILED THE 60MS BUDGET
+
+The actual dependent 15-step × 2-branch separate-CFG depth loop measured **p99=70.8ms (mean 61.3ms)** on M5 Pro — over the 60ms budget. Frame margin was 9.2ms (target ≥20ms). This invalidates separate-evaluation as the CFG ABI. Evidence: `benchmarks/orion-ane-depth-loop-result.json`. The project is at a strategic decision point (channel-pack, optimize, or archive Orion depth). G009 (production-path multi-chunk BLOBFILE contract) still stands — the failure is latency, not correctness.
 
 ### G009 multi-chunk BLOBFILE contract (VoXtream-side)
 
