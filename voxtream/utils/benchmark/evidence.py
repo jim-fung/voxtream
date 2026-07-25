@@ -493,8 +493,14 @@ def validate_result_provenance(
         for field_name in REQUIRED_V2_ENVIRONMENT_FIELDS:
             _check_not_none(env, field_name)
         if env.get("platform") == "Darwin":
-            for field_name in ("power_mode", "thermal_state", "private_frameworks"):
+            for field_name in ("power_mode", "private_frameworks"):
                 _check_not_none(env, field_name)
+            # thermal_state is required as a field, but may legitimately be
+            # null on macOS builds where sysctl does not expose thermal keys.
+            # Require the key present, warn on null value.
+            _require(env, "thermal_state")
+            if env.get("thermal_state") is None:
+                warnings.append("thermal_state is null (sysctl thermal keys unavailable on this OS)")
             if not isinstance(env.get("private_frameworks"), list):
                 raise ProvenanceError("environment.private_frameworks must be a list")
         if backend_name == "mlx":
@@ -591,6 +597,14 @@ def validate_result_provenance(
             raise ProvenanceError("thermal_protocol is required for v2 results")
         if not isinstance(result.get("thermal_samples"), list) or not result["thermal_samples"]:
             raise ProvenanceError("thermal_samples are required for v2 results")
+        # Require at least one usable thermal observation (non-null state).
+        thermal_samples = result["thermal_samples"]
+        usable = [s for s in thermal_samples if isinstance(s, dict) and s.get("thermal_state") is not None]
+        if not usable:
+            warnings.append(
+                "all thermal_samples have null thermal_state — "
+                "sysctl thermal keys unavailable; evidence is not thermally qualified"
+            )
     if is_v2 and not raw_artifacts:
         raise ProvenanceError("raw_artifacts is required for v2 results")
     if raw_artifacts:

@@ -63,6 +63,8 @@ class EnduranceResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema": "voxtream.endurance/1.0",
+            "classification": "diagnostic" if self.frame_deadline_misses > 0 else "qualified",
             "duration_sec": self.duration_sec,
             "total_frames": self.total_frames,
             "frame_stats_ms": self.frame_stats_ms,
@@ -135,7 +137,7 @@ def run_endurance(
     gen_times_ms: list[float] = []
     thermal_samples: list[ThermalSample] = []
     start_ns = time.perf_counter_ns()
-    last_thermal_poll = start_ns
+    last_thermal_poll = 0  # relative ns since start, matching elapsed_ns
     _reset_peak_memory()
 
     frame_index = 0

@@ -10,3 +10,10 @@ gradio_cached_examples/
 wavlm-large/
 .codex
 .DS_Store
+
+# Legacy/diagnostic Orion exports — large checkpoint-derived artifacts.
+# These are diagnostic-only (schema 1.4, dirty revisions) and must not be
+# staged as current G009 evidence. Regenerate via the G009 export path.
+benchmarks/orion-depth-export/
+benchmarks/orion-depth-export-v14/
+benchmarks/orion-depth-export-v15/

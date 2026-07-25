@@ -540,7 +540,7 @@ def endurance(argv: list[str] | None = None) -> int:
           f"({args.transformer_backend}, quantize={args.quantize})...")
     result = run_endurance(
         generator,
-        prompt_audio_path=args.prompt,
+        prompt_audio_path=Path(args.prompt),
         text=args.text,
         duration_sec=args.duration,
         thermal_sampling_ms=args.thermal_sampling_ms,

@@ -676,6 +676,49 @@ class TestResultProvenanceValidator:
         with pytest.raises(ProvenanceError, match="macos_build"):
             validate_result_provenance(d, require_v2_environment=True)
 
+    def test_v2_missing_thermal_state_key_raises(self):
+        """Missing environment.thermal_state key must raise (field is required)."""
+        d = _make_v2_result()
+        del d["environment"]["thermal_state"]
+        with pytest.raises(ProvenanceError, match="thermal_state"):
+            validate_result_provenance(d)
+
+    def test_v2_null_thermal_state_warns(self, tmp_path):
+        """Null thermal_state must warn, not raise (sysctl unavailable on some OS)."""
+        d = _make_v2_result()
+        d["environment"]["thermal_state"] = None
+        # Write to a temp file so raw_artifacts path verification can resolve.
+        import json
+        result_path = tmp_path / "result.json"
+        # Create the raw artifact so its hash verifies.
+        manifest_dir = tmp_path / "manifests"
+        manifest_dir.mkdir()
+        manifest_file = manifest_dir / "baseline.json"
+        manifest_file.write_text("test")
+        import hashlib
+        manifest_hash = hashlib.sha256(b"test").hexdigest()
+        d["raw_artifacts"]["baseline_manifest"]["sha256"] = manifest_hash
+        result_path.write_text(json.dumps(d))
+        warnings = validate_result_provenance(result_path)
+        assert any("thermal_state is null" in w for w in warnings)
+
+    def test_v2_all_null_thermal_samples_warns(self, tmp_path):
+        """All-null thermal_samples must warn about unqualified evidence."""
+        d = _make_v2_result()
+        d["thermal_samples"] = [{"thermal_state": None}]
+        import json
+        result_path = tmp_path / "result.json"
+        manifest_dir = tmp_path / "manifests"
+        manifest_dir.mkdir()
+        manifest_file = manifest_dir / "baseline.json"
+        manifest_file.write_text("test")
+        import hashlib
+        manifest_hash = hashlib.sha256(b"test").hexdigest()
+        d["raw_artifacts"]["baseline_manifest"]["sha256"] = manifest_hash
+        result_path.write_text(json.dumps(d))
+        warnings = validate_result_provenance(result_path)
+        assert any("not thermally qualified" in w for w in warnings)
+
 
 # ---------------------------------------------------------------------------
 # A006: Corpus and depth fixtures
