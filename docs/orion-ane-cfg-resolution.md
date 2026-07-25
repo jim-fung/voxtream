@@ -97,9 +97,19 @@ actual 15-step dependent loop (Epic I) is the decisive test. If it exceeds
 
 ## Contingency
 
-This selection is contingent on Epic I (the dependent 15-step depth loop)
-confirming that the measured p99 remains below 60 ms. If Epic I fails, this
-decision is revisited with the actual measured data.
+**UPDATE 2026-07-25: The dependent 15-step loop was measured and FAILED the
+p99 gate.** The actual loop p99 is 70.8ms (mean 61.3ms) vs the 60ms budget.
+Separate evaluation is NOT viable at p99. See
+`docs/orion-ane-epic-i-result.md` for the full evidence.
+
+This invalidates the conservative separate-evaluation selection. The options
+are:
+1. Pursue channel-packing (halves eval count → ~35ms projected p99, but
+   requires 2048 channels and unproven correctness).
+2. Optimize the per-layer graph (reduce the 2.03ms mean chain time).
+3. Archive Orion depth inference and return optimization effort to MLX.
+
+The project is at a strategic decision point.
 
 ## Remaining Epic H work (deferred)
 
