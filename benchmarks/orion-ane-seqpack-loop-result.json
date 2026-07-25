@@ -1,0 +1,42 @@
+{
+  "cfg_abi" : "orion.cfg.sequence-pack\/1.0",
+  "cfg_branches" : 1,
+  "compile_attempts" : 2,
+  "compile_count_delta" : 2,
+  "depth_budget_ms" : 60,
+  "depth_budget_passed" : true,
+  "depth_steps" : 15,
+  "export_root" : "\/Users\/dekal\/tooling\/voxtream\/benchmarks\/orion-depth-export-seqpack",
+  "failure_stage" : null,
+  "finite" : true,
+  "frame_budget_ms" : 80,
+  "frame_margin_ms" : 39.709878750000001,
+  "iterations_per_sample" : 15,
+  "layers" : 4,
+  "margin_target_ms" : 20,
+  "operating_system" : "Version 27.0 (Build 26A5378n)",
+  "packed_seq" : 64,
+  "passed" : true,
+  "schema" : "orion.voxtream.depth-loop-result\/1.0",
+  "timing" : {
+    "cfg_abi" : "orion.cfg.sequence-pack\/1.0",
+    "evals_per_step" : 5,
+    "full_loop" : {
+      "count" : 30,
+      "max_ms" : 40.347166666666666,
+      "mean_ms" : 37.37029305555555,
+      "min_ms" : 31.8705,
+      "p50_ms" : 38.861395833333333,
+      "p95_ms" : 39.892908333333331,
+      "p99_ms" : 40.290121249999999
+    },
+    "inter_layer_transfer" : "iosurface-pipe-no-host-roundtrip",
+    "packed_seq" : 64,
+    "samples" : 30,
+    "shape_not_data_dependent" : "identical inputs reproduce production latency",
+    "surface_allocation" : "outside-timed-region",
+    "timing_method" : "actual-15-step-sequence-packed-depth-loop",
+    "total_evals_per_sample" : 75,
+    "warmup" : 2
+  }
+}
