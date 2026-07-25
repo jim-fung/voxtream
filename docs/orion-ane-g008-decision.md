@@ -135,3 +135,53 @@ closes Orion depth inference and retains MLX.
 
 Probe provenance and limitations are recorded in
 `benchmarks/orion-ane-multichunk-probe.json`.
+
+## Aggregate Complete-Layer Gate: PASSED (2026-07-25)
+
+The reopened experiment succeeded on Apple M5 Pro. All 16 layer-0 tensors
+(9 weights + 7 constants, ~55 MB) were packed into one multi-chunk BLOBFILE,
+and the existing monolithic complete-layer graph compiled and evaluated as
+**one ANE program, one evaluation per layer, one fresh compile** — no
+fallback partition was needed. The probe
+(`Orion/tests/test_voxtream_aggregate_layer_ane.m`) rewrites the frontend
+graph's BLOBFILE references to aggregate chunk offsets and uses the legacy
+compile path; production one-tensor-per-file contracts are unchanged.
+
+Layer-0 gates (both fixture batches, logical tokens [0,16) per the execution
+contract; padding slots [16,32) are discarded):
+
+- parity `max_abs = 0.015625`, `relative_l2 <= 0.000421` — identical to the
+  archived 15-program chain (`0.015625`, `0.0004206/0.0003838`);
+- output finite and bit-deterministic across repeat evaluation;
+- contiguous layer invocation (surface write -> eval -> readback): p50
+  0.497 ms, p99 0.51-0.54 ms across five runs;
+- separate-CFG depth projection `p99 * 15 * 2 = 15.3-16.1 ms` versus the
+  60 ms depth budget.
+
+The 0.5 ms per-layer p99 informational target was missed by ~6% (device eval
+alone is ~0.48-0.51 ms). The user ruled on 2026-07-25 that the binding
+latency gate is the 60 ms separate-CFG depth-budget projection, which passes
+with ~3.7x margin.
+
+Empirical depth validation (`VOXTREAM_AGGREGATE_DEPTH=1`): layers 1-3 were
+weight-patched from the layer-0 donor (**zero recompiles**, 3 patches) plus
+one final-norm compile — 2 compiles total, 5 evaluations per full-depth
+invocation. Contiguous 4-layer + final-norm p99 = 2.09-2.12 ms; mean-layer
+projection 15.4 ms < 60 ms. Chained parity: layer 0/1 inside the one-layer
+gate; later stages drift only by inherent fp16 accumulation and match the
+archived 15-program 4-layer chain bit-for-bit (final-norm max_abs
+0.05712890625 / 0.0078125, relative_l2 0.0024322 / 0.0014464 for batches
+0/1). rel_l2 <= 0.0024 on every stage.
+
+Compiler budget: 8 of the 10 bounded fresh compile attempts were consumed
+across all probe runs.
+
+Evidence: `benchmarks/orion-ane-aggregate-layer-probe.json` (schema
+`orion.voxtream.aggregate-layer-result/1.0`); MIL, chunk-offset table, and
+output dumps in `benchmarks/orion-aggregate-layer-debug/`.
+
+This result does not by itself close VXANE-G008 or unblock Epics H/I: the
+aggregate format is diagnostic-only (raw MIL, legacy compile, no binding
+plan). Production adoption requires a multi-chunk BLOBFILE contract in the
+exporter, plan schema, validator, and runtime, plus private-runtime failure
+injection and leak accounting, before a signed G008 decision.
