@@ -8,15 +8,27 @@ appends (never renumbers). See the cross-language mapping table below.
 Native failure → recommended action (PRD ORX-400: every native failure maps to
 retry, worker replacement, MLX recovery, or request failure):
 
-    ORION_OK                    -> CONTINUE      (no action)
-    ORION_ERR_COMPILE_FAILED    -> RETRY
-    ORION_ERR_EVAL_FAILED       -> RETRY
-    ORION_ERR_BUDGET_EXHAUSTED  -> WORKER_REPLACE (fail-closed; rotate worker)
-    ORION_ERR_SURFACE_INVALID   -> RETRY
-    ORION_ERR_PLAN_INVALID      -> REQUEST_FAIL
-    ORION_ERR_TIMEOUT           -> WORKER_REPLACE
-    ORION_ERR_WORKER_DIED       -> WORKER_REPLACE
-    ORION_ERR_CANCELLED         -> CANCEL         (clean discard)
+    ORION_OK                       -> CONTINUE      (no action)
+    ORION_ERR_COMPILE_FAILED       -> RETRY
+    ORION_ERR_EVAL_FAILED          -> RETRY
+    ORION_ERR_BUDGET_EXHAUSTED     -> WORKER_REPLACE (fail-closed; rotate worker)
+    ORION_ERR_SURFACE_INVALID      -> RETRY
+    ORION_ERR_PLAN_INVALID         -> REQUEST_FAIL
+    ORION_ERR_TIMEOUT              -> WORKER_REPLACE
+    ORION_ERR_WORKER_DIED          -> WORKER_REPLACE
+    ORION_ERR_CANCELLED            -> CANCEL         (clean discard)
+    ERR_PROTOCOL_MISMATCH          -> REQUEST_FAIL   (host-side only; see below)
+
+``ERR_PROTOCOL_MISMATCH`` (ORX-405) is the one entry that is NOT mirrored from
+``core/orion_error.h``: it is a host-side (Python) error detected when the
+Orion ``depth-eval`` CLI echoes a ``protocol_version`` that does not match the
+runner's :data:`~voxtream.backends.orion.runner.PROTOCOL_VERSION`. The C worker
+cannot observe host/CLI wire-shape mismatches, so the host owns this code. It
+appends at value 9 (the C enum tops out at ``ERR_CANCELLED = 8``) and never
+renumbers existing values; if a future C release adds its own value 9, this
+host-side code must be relocated. Recommended action is ``REQUEST_FAIL`` — a
+protocol mismatch means the binary is wrong/incompatible and the user must
+rebuild or pick a different backend; it is NOT retryable.
 
 :class:`OrionErrorAction` also includes :attr:`MLX_RECOVERY`, which the host
 orchestrator applies when worker rotation is exhausted (for example after
@@ -37,7 +49,13 @@ COMPILE_EMPIRICAL_LIMIT = 119
 
 
 class OrionError(IntEnum):
-    """Native failure codes. Values mirror the C enum ``OrionError`` 1:1."""
+    """Native failure codes. Values mirror the C enum ``OrionError`` 1:1.
+
+    The one exception is :attr:`ERR_PROTOCOL_MISMATCH`, a host-side (Python)
+    code from ORX-405 with no C counterpart (the C worker cannot observe a
+    host/CLI wire-shape mismatch). It appends at 9 and never renumbers the
+    C-mirrored values 0..8.
+    """
 
     OK = 0
     ERR_COMPILE_FAILED = 1
@@ -48,6 +66,12 @@ class OrionError(IntEnum):
     ERR_TIMEOUT = 6
     ERR_WORKER_DIED = 7
     ERR_CANCELLED = 8
+    #: ORX-405: host-side only (no C mirror). The Orion ``depth-eval`` CLI
+    #: echoed a ``protocol_version`` in its evidence JSON that does not match
+    #: the runner's :data:`PROTOCOL_VERSION` — the binary is
+    #: wrong/incompatible and the user must rebuild or pick a different
+    #: backend. Recommended action ``REQUEST_FAIL`` (not retryable).
+    ERR_PROTOCOL_MISMATCH = 9
 
 
 class OrionErrorAction(IntEnum):
@@ -72,6 +96,9 @@ _ERROR_NAMES = {
     OrionError.ERR_TIMEOUT: "ORION_ERR_TIMEOUT",
     OrionError.ERR_WORKER_DIED: "ORION_ERR_WORKER_DIED",
     OrionError.ERR_CANCELLED: "ORION_ERR_CANCELLED",
+    # Host-side only (ORX-405); no C counterpart — use the host's own name
+    # rather than the ORION_* C convention to make the provenance explicit.
+    OrionError.ERR_PROTOCOL_MISMATCH: "ERR_PROTOCOL_MISMATCH",
 }
 
 # Primary recommended action per native error (mirrors orion_error.c).
@@ -85,6 +112,9 @@ _RECOMMENDED_ACTIONS = {
     OrionError.ERR_TIMEOUT: OrionErrorAction.WORKER_REPLACE,
     OrionError.ERR_WORKER_DIED: OrionErrorAction.WORKER_REPLACE,
     OrionError.ERR_CANCELLED: OrionErrorAction.CANCEL,
+    # ORX-405: host-side protocol mismatch — the binary is wrong/incompatible;
+    # the user must rebuild or pick a different backend. NOT retryable.
+    OrionError.ERR_PROTOCOL_MISMATCH: OrionErrorAction.REQUEST_FAIL,
 }
 
 

@@ -17,6 +17,9 @@ from voxtream.backends.orion.errors import (
 )
 
 # Stable value contract: these integers MUST match core/orion_error.h.
+# ERR_PROTOCOL_MISMATCH (9) is the lone exception — a host-side (Python) code
+# from ORX-405 with no C counterpart (the C worker cannot observe a host/CLI
+# wire-shape mismatch). It appends at 9 and never renumbers the C values 0..8.
 EXPECTED_VALUES = {
     OrionError.OK: 0,
     OrionError.ERR_COMPILE_FAILED: 1,
@@ -27,11 +30,29 @@ EXPECTED_VALUES = {
     OrionError.ERR_TIMEOUT: 6,
     OrionError.ERR_WORKER_DIED: 7,
     OrionError.ERR_CANCELLED: 8,
+    OrionError.ERR_PROTOCOL_MISMATCH: 9,
 }
 
 
 def test_values_match_c_enum():
     assert EXPECTED_VALUES == {code: code.value for code in OrionError}
+
+
+def test_c_mirrored_values_match_c_enum():
+    """Codes 0..8 mirror core/orion_error.h 1:1; only ERR_PROTOCOL_MISMATCH
+    (9) is a host-side extension."""
+    c_mirrored = {code: code.value for code in OrionError if code.value <= 8}
+    expected_c_only = {
+        code: value for code, value in EXPECTED_VALUES.items() if value <= 8
+    }
+    assert c_mirrored == expected_c_only
+
+
+def test_protocol_mismatch_is_host_side_only_extension():
+    """ERR_PROTOCOL_MISMATCH is the only code above the C-mirrored range."""
+    above_c = [code for code in OrionError if code.value > 8]
+    assert above_c == [OrionError.ERR_PROTOCOL_MISMATCH]
+    assert OrionError.ERR_PROTOCOL_MISMATCH == 9
 
 
 def test_values_are_contiguous_from_zero():
@@ -66,6 +87,9 @@ EXPECTED_ACTIONS = {
     OrionError.ERR_TIMEOUT: OrionErrorAction.WORKER_REPLACE,
     OrionError.ERR_WORKER_DIED: OrionErrorAction.WORKER_REPLACE,
     OrionError.ERR_CANCELLED: OrionErrorAction.CANCEL,
+    # ORX-405: host-side protocol mismatch — binary wrong/incompatible; NOT
+    # retryable, the user must rebuild or pick a different backend.
+    OrionError.ERR_PROTOCOL_MISMATCH: OrionErrorAction.REQUEST_FAIL,
 }
 
 

@@ -389,7 +389,7 @@ are valid reasons to reject an individual candidate.
 | [x] | `ORX-401` | P0 | Add real private-eval failure injection | ORX-400 | Failures before, during, and after eval are observable and reproducible |
 | [x] | `ORX-402` | P0 | Add IOSurface/resource leak accounting | ORX-401 | Success, failure, cancellation, and worker death return to a measured resource baseline |
 | [x] | `ORX-403` | P0 | Implement host-authoritative transaction state | ORX-200 | Failed ANE work cannot mutate committed positions, tokens, or emitted frame state |
-| [ ] | `ORX-404` | P0 | Implement MLX rebuild continuation | ORX-403 | Continuation matches a clean MLX run from the same logical state |
+| [x] | `ORX-404` | P0 | Implement MLX rebuild continuation | ORX-403 | Continuation matches a clean MLX run from the same logical state |
 | [ ] | `ORX-405` | P0 | Build versioned native worker protocol | ORX-400, ORX-403 | Requests, ownership, telemetry, cancellation, and protocol errors are unambiguous |
 | [x] | `ORX-406` | P0 | Add worker crash/hang watchdog | ORX-405 | Main process remains responsive and replaces or disables a failed worker within a bound |
 | [ ] | `ORX-407` | P0 | Implement program cache identity | ORX-003, ORX-405 | Revision, graph, plan, weights, OS, hardware, and config changes prevent stale reuse |

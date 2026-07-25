@@ -71,10 +71,18 @@ no-watchdog default are unchanged. The clock is injectable so tests exercise
 the HUNG path without real sleeps > 50ms.
 
 ## ORX-407: Program cache identity
-**Status: design (capability probe validates identity fields).**
-The capability probe (`capability.py:_validate_cache_identity`) checks 6
-required identity fields: `orion_revision`, `graph_hash`, `plan_hash`,
-`weight_manifest_sha256`, `macos_build`, `hardware`. A cached program cannot
-be reused if any field changes. The ANE's own MIL-content cache (identical
-MIL text is free) provides the hardware-level cache identity. The binding
-plan's `graph_identity` + `mil_identity` provide the software-level identity.
+**Status: implemented (capability probe requires all 7 identity dimensions).**
+The capability probe (`capability.py:_validate_cache_identity`) requires
+seven identity fields before a program cache entry may be reused:
+`orion_revision`, `graph_hash`, `plan_hash`, `weight_manifest_sha256`,
+`macos_build`, `hardware`, and `config_signature`. A cached program cannot be
+reused if any field changes or is absent (the gate fails closed). The ANE's
+own MIL-content cache (identical MIL text is free) provides the
+hardware-level cache identity; the binding plan's `graph_identity` +
+`mil_identity` provide the software-level identity. The seventh dimension,
+`config_signature`, is produced by `compute_config_signature` — a stable
+SHA-256 over canonical JSON of the config fields that affect execution but
+might not alter the graph or plan (`cfg_ac_gamma`, `decode_bucket`, `dtype`).
+Adding it closes the stale-reuse gap: a config-only change (e.g. a CFG-gamma
+or dtype bump) that would otherwise reuse a stale program cache now
+invalidates the identity and forces revalidation.

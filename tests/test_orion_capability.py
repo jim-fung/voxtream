@@ -22,6 +22,7 @@ from voxtream.backends.orion.capability import (
     GATE_PLATFORM,
     MIN_MACOS_VERSION,
     CapabilityReport,
+    compute_config_signature,
     probe_capability,
 )
 
@@ -203,13 +204,25 @@ def test_probe_rejects_missing_export_manifest_file(tmp_path, monkeypatch):
     assert "not found" in report.detail
 
 
-def test_probe_validates_cache_identity_when_supplied(tmp_path, monkeypatch):
-    _patch_platform(monkeypatch)
-    root = _fake_orion(tmp_path)
+def _full_identity(**overrides) -> dict:
+    """Build a valid 7-field cache identity, applying per-key overrides.
+
+    The config dimension (ORX-407) is the 7th field; tests that omit it are
+    exercising the fail-closed missing-field path.
+    """
     identity = {k: "x" * 64 for k in (
         "orion_revision", "graph_hash", "plan_hash",
         "weight_manifest_sha256", "macos_build", "hardware",
+        "config_signature",
     )}
+    identity.update(overrides)
+    return identity
+
+
+def test_probe_validates_cache_identity_when_supplied(tmp_path, monkeypatch):
+    _patch_platform(monkeypatch)
+    root = _fake_orion(tmp_path)
+    identity = _full_identity()
     report = probe_capability(orion_root=root, cache_identity=identity)
     assert report.available is True
     assert GATE_CACHE_IDENTITY in report.checked_gates
@@ -220,7 +233,8 @@ def test_probe_rejects_cache_identity_missing_fields(tmp_path, monkeypatch):
     root = _fake_orion(tmp_path)
     # Missing graph_hash and plan_hash.
     identity = {k: "x" * 64 for k in (
-        "orion_revision", "weight_manifest_sha256", "macos_build", "hardware",
+        "orion_revision", "weight_manifest_sha256",
+        "macos_build", "hardware", "config_signature",
     )}
     report = probe_capability(orion_root=root, cache_identity=identity)
     assert report.available is False
@@ -231,14 +245,73 @@ def test_probe_rejects_cache_identity_missing_fields(tmp_path, monkeypatch):
 def test_probe_rejects_cache_identity_with_null_fields(tmp_path, monkeypatch):
     _patch_platform(monkeypatch)
     root = _fake_orion(tmp_path)
-    identity = {k: ("x" * 64 if k != "plan_hash" else None) for k in (
+    identity = _full_identity(plan_hash=None)
+    report = probe_capability(orion_root=root, cache_identity=identity)
+    assert report.available is False
+    assert report.failed_gate == GATE_CACHE_IDENTITY
+    assert "plan_hash" in report.detail
+
+
+def test_cache_identity_rejects_missing_config_signature(tmp_path, monkeypatch):
+    """ORX-407: config is a required identity dimension; fail closed without it."""
+    _patch_platform(monkeypatch)
+    root = _fake_orion(tmp_path)
+    # All six pre-ORX-407 fields present, but no config_signature.
+    identity = {k: "x" * 64 for k in (
         "orion_revision", "graph_hash", "plan_hash",
         "weight_manifest_sha256", "macos_build", "hardware",
     )}
     report = probe_capability(orion_root=root, cache_identity=identity)
     assert report.available is False
     assert report.failed_gate == GATE_CACHE_IDENTITY
-    assert "plan_hash" in report.detail
+    assert "config_signature" in report.detail
+
+
+def test_cache_identity_accepts_all_seven_fields(tmp_path, monkeypatch):
+    """ORX-407: a full 7-field identity (incl. config) passes the gate."""
+    _patch_platform(monkeypatch)
+    root = _fake_orion(tmp_path)
+    identity = _full_identity(config_signature="a" * 64)
+    report = probe_capability(orion_root=root, cache_identity=identity)
+    assert report.available is True
+    assert report.failed_gate is None
+    assert GATE_CACHE_IDENTITY in report.checked_gates
+
+
+def test_config_signature_changes_when_cfg_gamma_changes():
+    """A CFG-gamma change that would not alter graph/plan still invalidates cache."""
+    sig_3 = compute_config_signature(
+        {"cfg_ac_gamma": 3.0, "decode_bucket": DECODE_BUCKET, "dtype": "fp16"}
+    )
+    sig_5 = compute_config_signature(
+        {"cfg_ac_gamma": 5.0, "decode_bucket": DECODE_BUCKET, "dtype": "fp16"}
+    )
+    assert sig_3 != sig_5
+    assert len(sig_3) == 64 and len(sig_5) == 64
+
+
+def test_config_signature_changes_when_decode_bucket_changes():
+    """A decode-bucket change that would not alter graph/plan still invalidates."""
+    a = compute_config_signature(
+        {"cfg_ac_gamma": 3.0, "decode_bucket": 16, "dtype": "fp16"}
+    )
+    b = compute_config_signature(
+        {"cfg_ac_gamma": 3.0, "decode_bucket": 32, "dtype": "fp16"}
+    )
+    assert a != b
+
+
+def test_config_signature_stable_for_same_config():
+    """The same config (even with reordered keys) produces the same digest."""
+    config = {"dtype": "fp16", "cfg_ac_gamma": 3.0, "decode_bucket": 16}
+    again = {"cfg_ac_gamma": 3.0, "decode_bucket": 16, "dtype": "fp16"}
+    assert compute_config_signature(config) == compute_config_signature(again)
+    # Object/dict parity: an object exposing the same attributes matches a dict.
+    class _Cfg:
+        cfg_ac_gamma = 3.0
+        decode_bucket = 16
+        dtype = "fp16"
+    assert compute_config_signature(_Cfg()) == compute_config_signature(config)
 
 
 def test_probe_short_circuits_at_first_failure(tmp_path, monkeypatch):

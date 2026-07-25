@@ -29,6 +29,8 @@ Checks performed, in order (first failure wins, fail-closed):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import platform as _platform
 from dataclasses import dataclass, field
@@ -282,6 +284,17 @@ def _validate_export_manifest(manifest_path: Path) -> str | None:
     return None
 
 
+#: The config fields that change ANE execution behavior but might not change
+#: the binding graph/plan, so a stale cache could otherwise be silently reused
+#: when only these change. Listed explicitly because this is a security
+#: boundary (ORX-407): forgetting a field here means a stale-reuse gap.
+_CONFIG_SIGNATURE_FIELDS = (
+    "cfg_ac_gamma",   # acoustic CFG scale — folds into CFG combine kernel
+    "decode_bucket",  # logical token count produced per codebook step
+    "dtype",          # surface dtype (e.g. "fp16"/"float16")
+)
+
+
 _CACHE_IDENTITY_REQUIRED_KEYS = (
     "orion_revision",
     "graph_hash",
@@ -289,7 +302,58 @@ _CACHE_IDENTITY_REQUIRED_KEYS = (
     "weight_manifest_sha256",
     "macos_build",
     "hardware",
+    "config_signature",
 )
+
+
+def compute_config_signature(config: Any) -> str:
+    """Return a stable hex digest over the config fields that affect execution
+    but might not affect the binding graph/plan.
+
+    The digest covers the seven identity dimensions the program cache must
+    distinguish (ORX-407). The first six (revision/graph/plan/weights/OS/
+    hardware) are passed through the cache identity dict verbatim; the seventh
+    (``config``) is this signature. Without it, a config change that does not
+    alter the graph or plan — e.g. ``cfg_ac_gamma``, the decode bucket, or the
+    surface dtype — would silently reuse a stale program cache. This helper
+    folds the execution-affecting config fields into one opaque string so the
+    existing ``_validate_cache_identity`` logic picks them up.
+
+    The canonical JSON is sorted and contains no whitespace, so any two configs
+    with the same field values produce the same digest regardless of dict
+    insertion order. Unset attributes are normalized to ``None`` (e.g. a plain
+    ``dict`` without a key, an object missing an attribute, or ``None`` itself)
+    so that "absent" is itself a stable value.
+
+    Parameters
+    ----------
+    config
+        The resolved config. May be a dataclass / object exposing the named
+        fields as attributes, a plain ``dict`` of the same keys, or ``None``.
+
+    Returns
+    -------
+    str
+        A 64-character lowercase hex SHA-256 digest of the canonical JSON over
+        the execution-affecting fields. Always non-empty; callers that fail to
+        supply a config simply get the digest of all-``None`` values and the
+        cache identity must still be supplied with that digest (the fail-closed
+        gate is keyed on presence of the field, not its value).
+    """
+    view = {}
+    for name in _CONFIG_SIGNATURE_FIELDS:
+        view[name] = _config_field(config, name)
+    canonical = json.dumps(view, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _config_field(config: Any, name: str) -> Any:
+    """Read ``name`` from a dict or object, normalizing absent to ``None``."""
+    if config is None:
+        return None
+    if isinstance(config, dict):
+        return config.get(name)
+    return getattr(config, name, None)
 
 
 def _validate_cache_identity(identity: dict[str, Any]) -> str | None:
@@ -298,7 +362,10 @@ def _validate_cache_identity(identity: dict[str, Any]) -> str | None:
     A program cache entry is only reusable when its full identity (Orion
     revision, graph, plan, weights, OS build, hardware, config) is present and
     matches the current run. Missing or null fields mean the cache cannot be
-    trusted (ORX-407).
+    trusted (ORX-407). The config dimension is folded in via
+    :func:`compute_config_signature` so a config change that does not alter the
+    graph or plan (e.g. CFG gamma, decode bucket, dtype) still invalidates the
+    cache.
     """
     if not isinstance(identity, dict):
         return "cache identity is not a dict"
@@ -331,5 +398,6 @@ __all__ = [
     "GATE_PLATFORM",
     "MIN_MACOS_VERSION",
     "CapabilityReport",
+    "compute_config_signature",
     "probe_capability",
 ]
