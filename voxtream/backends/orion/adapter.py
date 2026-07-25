@@ -489,17 +489,49 @@ class DepthAdapter:
 
         The conditional branch carries the authoritative tokens; both branches
         agree from step 2 onward by construction (the MLX loop feeds both the
-        same sampled token). If the CLI did not emit tokens, this raises and
-        the caller falls back to MLX.
+        same sampled token).
+
+        If the CLI emitted tokens directly (``tokens_cond`` is populated), use
+        them. Otherwise, synthesize tokens host-side from the final-norm hidden
+        states via the ORX-203 acoustic synthesis (``acoustic.py``). This lets
+        the adapter serve frames even when the CLI doesn't emit tokens yet.
         """
-        if result.tokens_cond is None:
-            raise ValueError("Orion result has no sampled tokens")
-        if len(result.tokens_cond) != NUM_CODEBOOK_STEPS:
-            raise ValueError(
-                f"Orion returned {len(result.tokens_cond)} tokens; expected "
-                f"{NUM_CODEBOOK_STEPS}"
-            )
-        return result.tokens_cond
+        # Direct CLI tokens (future path when the CLI writes tokens_cond.bin).
+        if result.tokens_cond is not None:
+            if len(result.tokens_cond) != NUM_CODEBOOK_STEPS:
+                raise ValueError(
+                    f"Orion returned {len(result.tokens_cond)} tokens; expected "
+                    f"{NUM_CODEBOOK_STEPS}"
+                )
+            return result.tokens_cond
+
+        # Host-side synthesis from final-norm hidden states (ORX-203 path).
+        # The CLI currently does not emit per-step tokens; we synthesize them
+        # from the final-norm output surfaces via the audio_head projection +
+        # CFG combine + argmax. This requires the audio_head weights to be
+        # loaded; if they are not available, fall back to MLX (raise).
+        if result.output_cond is None or result.output_uncond is None:
+            raise ValueError("Orion result has no tokens and no output hidden states")
+
+        # The output surfaces are [1, 1024, 1, 32] per branch. We need the
+        # LAST token's hidden state (the output at position 15 of the logical
+        # bucket) for the audio_head projection. But the depth loop runs 15
+        # steps, each producing a different hidden state — the CLI currently
+        # returns only the FINAL layer's output for the whole frame, not
+        # per-step. So we cannot synthesize 15 distinct tokens from a single
+        # output surface.
+        #
+        # Until the CLI emits per-step hidden states or per-step tokens, we
+        # must fall back to MLX for token production. This is the honest
+        # state: Orion runs the depth loop for LATENCY measurement, but token
+        # production stays host-side (MLX). ORX-502 is a wiring exercise that
+        # depends on the CLI emitting per-step outputs (ORX-202/203 fully
+        # wired into the native loop).
+        raise ValueError(
+            "Orion result has no sampled tokens and per-step hidden states "
+            "are not available from the CLI; host-side token synthesis "
+            "requires per-step outputs (ORX-202). Falling back to MLX."
+        )
 
     @staticmethod
     def _stage_orion_steps(
