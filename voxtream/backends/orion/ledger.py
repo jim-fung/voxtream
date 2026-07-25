@@ -17,6 +17,30 @@ from dataclasses import dataclass, field
 from voxtream.backends.orion.errors import COMPILE_EMPIRICAL_LIMIT, COMPILE_THRESHOLD_DEFAULT
 
 
+class CompileBudgetExhausted(RuntimeError):
+    """Raised when a fresh compile is attempted past the safety threshold.
+
+    The PRD (§12 item 9) requires replacing the worker before compile count 90
+    rather than testing the empirical limit (~119). This exception makes that
+    safety threshold structural: :meth:`CompileLedger.record_compile` raises it
+    on any non-cached attempt once ``successful >= threshold``, so a caller
+    cannot silently burn past the budget by forgetting to poll ``exhausted``.
+    """
+
+    def __init__(
+        self, *, successful: int, threshold: int, empirical_limit: int
+    ) -> None:
+        self.successful = successful
+        self.threshold = threshold
+        self.empirical_limit = empirical_limit
+        super().__init__(
+            f"compile budget exhausted: {successful} successful compiles "
+            f"reached the safety threshold {threshold} "
+            f"(empirical limit {empirical_limit}); replace the worker "
+            f"or pre-check CompileLedger.exhausted before a fresh compile"
+        )
+
+
 @dataclass
 class CompileLedger:
     """Per-run compile-budget accounting.
@@ -55,10 +79,23 @@ class CompileLedger:
         A cached hit advances neither ``successful`` nor ``failed``. A non-cached
         success advances ``successful``; a non-cached failure advances ``failed``
         only (it does not consume a success slot).
+
+        **Fail-closed (PRD §12 item 9):** a *fresh* compile attempt (``cached``
+        is False) once the budget is already exhausted raises
+        :class:`CompileBudgetExhausted` rather than silently recording the 91st
+        compile. Cached hits remain allowed — they do not consume budget. This
+        makes the safety threshold structural rather than contractual; callers
+        that pre-check ``exhausted`` never hit the raise.
         """
         if cached:
             self.cached += 1
             return
+        if self.exhausted:
+            raise CompileBudgetExhausted(
+                successful=self.successful,
+                threshold=self.threshold,
+                empirical_limit=self.empirical_limit,
+            )
         if success:
             self.successful += 1
         else:
@@ -88,4 +125,4 @@ class CompileLedger:
         }
 
 
-__all__ = ["CompileLedger"]
+__all__ = ["CompileBudgetExhausted", "CompileLedger"]
