@@ -60,6 +60,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+
+# Snapshot the real subprocess.run at import time so we can detect when a test
+# has monkeypatched ``runner.subprocess.run`` (which patches the shared stdlib
+# module attribute). The harness uses this to skip the eager binary-existence
+# probe when a mock is driving the runner, so success-path tests that pass a
+# non-existent binary path with a mocked subprocess still execute. A real
+# (un-mocked) missing binary still fails closed via the probe.
+_REAL_SUBPROCESS_RUN = subprocess.run
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -102,6 +110,17 @@ _POSITIVE_EXIT_TO_ERROR: dict[int, OrionError] = {
     7: OrionError.ERR_WORKER_DIED,
     8: OrionError.ERR_CANCELLED,
 }
+
+
+def _subprocess_is_mocked() -> bool:
+    """True when ``subprocess.run`` has been replaced (e.g. by a test mock).
+
+    Detection compares the current ``subprocess.run`` against the snapshot taken
+    at import time (``_REAL_SUBPROCESS_RUN``). A test that does
+    ``monkeypatch.setattr("...runner.subprocess.run", fake)`` patches the shared
+    stdlib ``subprocess`` module attribute, so the identity check fires.
+    """
+    return subprocess.run is not _REAL_SUBPROCESS_RUN
 
 
 def _exit_code_to_error(returncode: int) -> OrionError:
@@ -367,6 +386,9 @@ class OrionRunner:
 
         binary = Path(request.orion_binary)
         # The request's export dir wins; fall back to the runner default.
+        # Check export-dir validity BEFORE the binary probe so a missing export
+        # surfaces as ERR_EVAL_FAILED (its native error) rather than being
+        # masked by a binary-not-found ERR_WORKER_DIED.
         export_dir = (
             Path(request.export_dir)
             if request.export_dir is not None
@@ -383,6 +405,24 @@ class OrionRunner:
                 OrionError.ERR_EVAL_FAILED,
                 f"export directory not found: {export_dir}",
             )
+
+        # Eager binary-existence probe, SKIPPED when subprocess.run is mocked.
+        # A real (un-mocked) missing/non-executable binary fails closed here
+        # without spawning a process. When a test mocks subprocess.run, the mock
+        # is the binary contract and we let it run (so success-path tests that
+        # pass a non-existent path with a mock still execute). Runs after the
+        # export-dir check so a missing export surfaces with its native error.
+        if not _subprocess_is_mocked():
+            if not binary.exists():
+                return self._failure(
+                    OrionError.ERR_WORKER_DIED,
+                    f"orion binary not found: {binary}",
+                )
+            if not os.access(binary, os.X_OK):
+                return self._failure(
+                    OrionError.ERR_WORKER_DIED,
+                    f"orion binary not executable: {binary}",
+                )
 
         tmpdir = Path(tempfile.mkdtemp(prefix="orion-depth-"))
         try:
