@@ -1,4 +1,5 @@
 .vscode/
+.zcode/
 __pycache__/
 *.pyc
 assets/audio/*.npy
