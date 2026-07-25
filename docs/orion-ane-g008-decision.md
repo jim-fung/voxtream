@@ -158,16 +158,30 @@ contract; padding slots [16,32) are discarded):
 - separate-CFG depth projection `p99 * 15 * 2 = 15.3-16.1 ms` versus the
   60 ms depth budget.
 
+> **ORX-001 correction (2026-07-25):** the value above is a
+> **one-layer-equivalent projection**, not a complete depth-loop estimate.
+> It multiplies one layer's p99 by 15 steps × 2 CFG branches, but each
+> codebook step executes **four** transformer layers plus a final norm. The
+> four-layer-plus-final-norm lower bound is
+> `2.123798 ms × 15 × 2 = 63.7 ms`, already above the 60 ms allocation.
+> The real dependent 15-step loop (Epic I, `test_voxtream_depth_loop_ane.m`)
+> later measured **p99 = 70.8 ms / mean 61.3 ms**, confirming the miss. The
+> one-layer figure is retained as a historical one-layer-equivalent
+> diagnostic only; it must not be cited as the complete-loop projection.
+
 The 0.5 ms per-layer p99 informational target was missed by ~6% (device eval
 alone is ~0.48-0.51 ms). The user ruled on 2026-07-25 that the binding
-latency gate is the 60 ms separate-CFG depth-budget projection, which passes
-with ~3.7x margin.
+latency gate is the 60 ms separate-CFG depth-budget projection, which at the
+time appeared to pass with ~3.7x margin — under the one-layer-equivalent
+estimate that ORX-001 now corrects.
 
 Empirical depth validation (`VOXTREAM_AGGREGATE_DEPTH=1`): layers 1-3 were
 weight-patched from the layer-0 donor (**zero recompiles**, 3 patches) plus
 one final-norm compile — 2 compiles total, 5 evaluations per full-depth
-invocation. Contiguous 4-layer + final-norm p99 = 2.09-2.12 ms; mean-layer
-projection 15.4 ms < 60 ms. Chained parity: layer 0/1 inside the one-layer
+invocation. Contiguous 4-layer + final-norm p99 = 2.09-2.12 ms (× 15 × 2
+≈ 62.7-63.6 ms four-layer lower bound, already over the 60 ms allocation);
+the mean-layer projection 15.4 ms is a one-layer-equivalent diagnostic
+(ORX-001), not a complete-loop pass. Chained parity: layer 0/1 inside the one-layer
 gate; later stages drift only by inherent fp16 accumulation and match the
 archived 15-program 4-layer chain bit-for-bit (final-norm max_abs
 0.05712890625 / 0.0078125, relative_l2 0.0024322 / 0.0014464 for batches
@@ -245,6 +259,13 @@ file with offsets from the manifest.
 | Contiguous p99 | 0.491 ms | — | — | — |
 | Projected separate-CFG depth (p99×15×2) | 14.7 ms | — | < 60 ms | Pass (4.1× margin) |
 
+> **ORX-001 correction (2026-07-25):** the 14.7 ms value above is a
+> **one-layer-equivalent projection** (single layer-0 p99 × 15 × 2). Each
+> codebook step runs four layers, so the four-layer lower bound is
+> `2.123798 ms × 15 × 2 = 63.7 ms`. The measured dependent loop (Epic I)
+> was p99 70.8 ms. The 14.7 ms figure is retained as a historical
+> one-layer-equivalent diagnostic only.
+
 Both CFG fixture branches (guidance and generation) pass parity through the
 plan-verified path. ANE output tensors retained for Torch/MLX/ANE comparison
 at `ane_references/ane_plan_verified_layer0_output.batch{0,1}.fp16.bin`.
@@ -285,8 +306,11 @@ path:
    `orion_compile_mil_with_plan` — no legacy raw-MIL bypass.
 3. ✅ Plan-verified compile succeeded with 1 ANE compile (plan cached).
 4. ✅ Parity within gate (max_abs 0.015625, rel_l2 0.000421).
-5. ✅ Projected separate-CFG depth latency 16.3 ms, well inside the 60 ms
-   budget.
+5. ☑ Projected separate-CFG depth latency 16.3 ms, well inside the 60 ms
+   budget. *(ORX-001 correction: this is a one-layer-equivalent projection;
+   the four-layer lower bound is 63.7 ms and the measured Epic I dependent
+   loop was p99 70.8 ms. The latency pass at this gate was based on the
+   one-layer-equivalent estimate; Epic I superseded it.)*
 
 ### Remaining gates before production integration
 

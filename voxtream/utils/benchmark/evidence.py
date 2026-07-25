@@ -30,6 +30,7 @@ from typing import Any
 
 from voxtream.utils.benchmark.schema import (
     ArtifactIdentity,
+    COMPATIBLE_DEPTH_LOOP_SCHEMAS,
     COMPATIBLE_VERSIONS,
     SCHEMA_VERSION,
     CompileStats,
@@ -793,17 +794,32 @@ def validate_orion_chain_result(
             )
 
     # --- Depth budget check ---
+    # ORX-002: the projection keys were renamed in the Orion tests to make
+    # explicit that these are one-layer-equivalent or stage-summed bounds,
+    # NOT complete-loop projections (each codebook step runs 4 layers). The
+    # real dependent loop measured 70.8 ms p99. Accept both old (historical
+    # JSON evidence) and new key names here.
     depth = result.get("depth", {})
     timing = depth.get("timing") or result.get("timing") or {}
-    projected = timing.get("projected_separate_cfg_depth_p99_ms") or timing.get(
-        "projected_15step_separate_cfg_stage_sum_p99_ms"
+    projection_keys = (
+        "mean_layer_projection_p99_ms",            # ORX-002 (aggregate probe)
+        "one_layer_equivalent_projection_p99_ms",  # ORX-002 (single-layer probe)
+        "stage_summed_bound_15step_separate_cfg_p99_ms",  # ORX-002 (chain)
+        "projected_separate_cfg_depth_p99_ms",     # legacy key (pre-ORX-002)
+        "projected_15step_separate_cfg_stage_sum_p99_ms",  # legacy key (chain)
     )
+    projected = None
+    for key in projection_keys:
+        if timing.get(key):
+            projected = timing[key]
+            break
     if projected is not None and projected > DEPTH_BUDGET_MS:
         # This is informational for diagnostic results (they may be archived
         # precisely because of the overshoot), but it must be surfaced.
         warnings.append(
             f"projected depth p99 ({projected:.1f} ms) exceeds "
-            f"DEPTH_BUDGET_MS ({DEPTH_BUDGET_MS} ms)"
+            f"DEPTH_BUDGET_MS ({DEPTH_BUDGET_MS} ms) "
+            f"[one-layer-equivalent/stage-summed bound; real loop 70.8 ms p99]"
         )
     # g-diagnostic-index format stores the projection per result_record.
     for record in result.get("result_records", []):
@@ -817,3 +833,96 @@ def validate_orion_chain_result(
             )
 
     return warnings
+
+
+# ---------------------------------------------------------------------------
+# ORX-004: Depth-loop evidence validator
+# ---------------------------------------------------------------------------
+
+
+def validate_depth_loop_evidence(
+    record: dict[str, Any] | str | Path,
+) -> list[str]:
+    """Validate a serialized :class:`voxtream.utils.benchmark.schema.DepthLoopEvidence` record.
+
+    Returns a list of human-readable problems; an empty list means the record
+    satisfies the ORX-004 acceptance set.  The validator is deliberately
+    permissive on the optional raw host-sample arrays and only enforces what
+    the PRD requires:
+
+    * a schema id is present and recognized;
+    * there are ``depth_steps * cfg_branches * layers`` per-step records,
+      *unless* a documented ``skip_reason`` is supplied;
+    * whole-frame p50 / p95 / p99 latency aggregates are present;
+    * a compile count is present;
+    * a ``passed`` boolean is present.
+
+    Unlike :func:`validate_result_provenance` / :func:`validate_orion_chain_result`,
+    this function reports shape problems rather than raising on them so the
+    caller can aggregate diagnostics.  It only raises :class:`ProvenanceError`
+    when the input itself is unusable (not a JSON object / file).
+    """
+    if isinstance(record, (str, Path)):
+        with Path(record).open() as f:
+            record = json.load(f)
+    if not isinstance(record, dict):
+        raise ProvenanceError("Depth-loop record is not a JSON object")
+
+    problems: list[str] = []
+
+    # --- schema id ---
+    schema_id = record.get("schema_id")
+    if not isinstance(schema_id, str) or not schema_id:
+        problems.append("schema_id is missing")
+    elif schema_id not in COMPATIBLE_DEPTH_LOOP_SCHEMAS:
+        problems.append(
+            f"schema_id {schema_id!r} is not a recognized depth-loop schema "
+            f"(expected one of {sorted(COMPATIBLE_DEPTH_LOOP_SCHEMAS)})"
+        )
+
+    # --- per-step record coverage (with documented-skip escape hatch) ---
+    depth_steps = record.get("depth_steps") or 15
+    cfg_branches = record.get("cfg_branches") or 2
+    layers = record.get("layers") or 4
+    expected_records = depth_steps * cfg_branches * layers
+
+    step_records = record.get("step_records")
+    if not isinstance(step_records, list):
+        problems.append("step_records must be a list")
+        step_records = []
+    skip_reason = record.get("skip_reason")
+    if len(step_records) < expected_records:
+        if isinstance(skip_reason, str) and skip_reason.strip():
+            # Documented skip — acceptable, record nothing.
+            pass
+        else:
+            problems.append(
+                f"step_records has {len(step_records)} entries but the "
+                f"geometry requires {expected_records} "
+                f"({depth_steps} steps x {cfg_branches} branches x "
+                f"{layers} layers), and no skip_reason is documented"
+            )
+
+    # --- whole-frame latency aggregates ---
+    aggregates = record.get("aggregates")
+    if not isinstance(aggregates, dict):
+        problems.append("aggregates is missing or not an object")
+        aggregates = {}
+    for key in ("p50_ms", "p95_ms", "p99_ms"):
+        if aggregates.get(key) is None:
+            problems.append(f"aggregates.{key} is missing")
+
+    # --- plan/program identity: compile count ---
+    program = record.get("program")
+    if not isinstance(program, dict):
+        problems.append("program is missing or not an object")
+        program = {}
+    compile_count = program.get("compile_count")
+    if not isinstance(compile_count, int) or isinstance(compile_count, bool) or compile_count < 0:
+        problems.append("program.compile_count must be a non-negative integer")
+
+    # --- passed flag ---
+    if not isinstance(record.get("passed"), bool):
+        problems.append("passed must be a boolean")
+
+    return problems

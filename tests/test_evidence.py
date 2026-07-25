@@ -219,7 +219,7 @@ def _make_v2_result(
 
 class TestSchemaV2:
     def test_schema_version_bumped(self):
-        assert SCHEMA_VERSION == "2.1.0"
+        assert SCHEMA_VERSION == "2.2.0"
 
     def test_environment_has_v2_fields(self):
         env = _make_minimal_env(
@@ -352,7 +352,7 @@ class TestSchemaV2:
         )
         j = result_to_json(result)
         parsed = json.loads(j)
-        assert parsed["schema_version"] == "2.1.0"
+        assert parsed["schema_version"] == "2.2.0"
         assert parsed["run_id"] == "r1"
         assert parsed["provenance"]["revisions"]["voxtream_revision"] == "abc"
 

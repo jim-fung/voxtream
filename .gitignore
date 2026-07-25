@@ -17,3 +17,5 @@ wavlm-large/
 benchmarks/orion-depth-export/
 benchmarks/orion-depth-export-v14/
 benchmarks/orion-depth-export-v15/
+benchmarks/orion-depth-export-v16/
+benchmarks/orion-aggregate-layer-debug/
