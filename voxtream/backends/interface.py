@@ -48,9 +48,11 @@ class DepthBackend(Protocol):
 
     Implementations MUST be transactional (PRD §5.3, ORX-403): a failed frame
     cannot emit audio or advance committed positions. The Orion adapter
-    composes :class:`OrionRunner` + :class:`DepthFrameTransaction` +
-    :class:`MlxRebuildContinuation` to enforce this; MLX is inherently
-    transactional because each frame is a clean forward pass.
+    enforces this via :class:`OrionRunner` + :class:`DepthFrameTransaction`:
+    on Orion failure the adapter rolls back the transaction and returns a
+    fallback signal that causes the MLX adapter to run its own depth loop from
+    the same pre-depth state — byte-identical to a clean MLX run. MLX is
+    inherently transactional because each frame is a clean forward pass.
 
     Inputs (logical, host-owned):
         last_hidden  — post-speaker-projection hidden ``(B, dim)`` (B=2 for CFG)

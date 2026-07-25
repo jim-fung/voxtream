@@ -71,12 +71,19 @@ def _fake_run(
     stderr: bytes = b"",
     write_outputs: bool = True,
     captured: dict | None = None,
+    wire_format: str = "legacy",
 ):
     """Build a ``subprocess.run`` replacement.
 
     On a zero exit it writes the expected output tensors/tokens and an evidence
     JSON into the paths the runner passed via argv. ``captured`` (if given) is
     populated with the per-frame temp directory so a test can assert cleanup.
+
+    ``wire_format`` selects the evidence JSON shape:
+      * ``"legacy"`` (default) — flat ``compile_count`` + ``timing_ms`` (the
+        pre-fix shape; kept for back-compat coverage).
+      * ``"real"`` — the keys the Orion depth-eval CLI actually emits:
+        ``compile_count_delta`` and nested ``timing.full_loop.{*_ms}``.
     """
 
     def fake_run(argv, **kwargs):  # noqa: ANN001 - matches subprocess.run signature
@@ -94,14 +101,31 @@ def _fake_run(
                 output_dir / "tokens_uncond.bin"
             )
             evidence_path = Path(_argv_value(argv, "--evidence"))
-            evidence_path.write_text(
-                json.dumps(
-                    {
-                        "compile_count": compile_count,
-                        "timing_ms": timing_ms or {"p99": 1.25},
+            if wire_format == "real":
+                # The keys apps/cli/commands/depth_eval.m actually emits.
+                # timing_ms=None -> omit the timing block entirely (untimed run,
+                # matching the CLI's `timed = !failure && full_loop_count > 0`).
+                evidence: dict = {
+                    "compile_count_delta": compile_count,
+                    "compile_count_before": 0,
+                    "compile_count_after": compile_count,
+                }
+                if timing_ms is not None:
+                    full_loop = timing_ms or {
+                        "p50_ms": 60.0, "p95_ms": 62.0, "p99_ms": 70.8,
+                        "max_ms": 74.3, "mean_ms": 61.3,
                     }
-                )
-            )
+                    evidence["timing"] = {
+                        "timing_method": "actual-15-step-separate-cfg-depth-loop",
+                        "full_loop": full_loop,
+                        "samples": 30,
+                    }
+            else:
+                evidence = {
+                    "compile_count": compile_count,
+                    "timing_ms": timing_ms or {"p99": 1.25},
+                }
+            evidence_path.write_text(json.dumps(evidence))
         return subprocess.CompletedProcess(args=argv, returncode=returncode, stdout=b"", stderr=stderr)
 
     return fake_run
@@ -276,7 +300,7 @@ def test_availability_true_with_real_executable():
         (-6, OrionError.ERR_WORKER_DIED),  # SIGABRT
         (-15, OrionError.ERR_WORKER_DIED),  # SIGTERM
         (99, OrionError.ERR_EVAL_FAILED),  # unknown -> conservative
-        (1, OrionError.ERR_EVAL_FAILED),  # unknown -> conservative
+        (1, OrionError.ERR_COMPILE_FAILED),  # CLI compile failure
     ],
 )
 def test_exit_code_mapping(tmp_path, monkeypatch, returncode, expected_error):
@@ -397,6 +421,73 @@ def test_success_reads_outputs_and_evidence(tmp_path, monkeypatch):
     assert result.compile_count == 2
     assert result.timing_ms["p99"] == 1.25
     assert result.timing_ms["samples"] == [1.0, 1.1]
+
+
+def test_success_reads_real_cli_wire_format(tmp_path, monkeypatch):
+    """The Orion depth-eval CLI emits compile_count_delta + nested timing.full_loop.
+
+    The runner must read those keys (not the legacy flat compile_count /
+    timing_ms), or compile-budget accounting (ORX-408) and latency telemetry
+    silently break. This test guards the wire-format contract against the
+    CLI source at apps/cli/commands/depth_eval.m (compile_count_delta @823,
+    timing.full_loop.{p*_ms} @1017-1025).
+    """
+    monkeypatch.setattr(
+        "voxtream.backends.orion.runner.subprocess.run",
+        _fake_run(
+            returncode=0,
+            compile_count=2,
+            timing_ms={"p50_ms": 60.0, "p95_ms": 62.0, "p99_ms": 70.8,
+                       "max_ms": 74.3, "mean_ms": 61.3},
+            wire_format="real",
+        ),
+    )
+    result = OrionRunner().eval_depth_frame(_make_request(tmp_path))
+    assert result.success is True
+    # compile_count must come from compile_count_delta, not the absent top-level key.
+    assert result.compile_count == 2
+    # timing_ms must be the flattened full_loop stats (with _ms suffix), not the
+    # nested metadata object.
+    assert result.timing_ms["p99_ms"] == 70.8
+    assert result.timing_ms["p50_ms"] == 60.0
+    assert result.timing_ms["max_ms"] == 74.3
+    # The nested metadata must NOT leak into the flat stats dict.
+    assert "timing_method" not in result.timing_ms
+    assert "full_loop" not in result.timing_ms
+
+
+def test_real_wire_format_with_absent_timing_block(tmp_path, monkeypatch):
+    """An untimed real CLI run (no ``timing`` key) yields empty timing, no crash.
+
+    The CLI only emits ``timing`` when ``timed = !failure && full_loop_count > 0``
+    (depth_eval.m). The runner must tolerate its absence and surface ``{}``.
+    """
+    monkeypatch.setattr(
+        "voxtream.backends.orion.runner.subprocess.run",
+        _fake_run(
+            returncode=0, compile_count=1, timing_ms=None, wire_format="real",
+        ),
+    )
+    result = OrionRunner().eval_depth_frame(_make_request(tmp_path))
+    assert result.success is True
+    assert result.compile_count == 1
+    assert result.timing_ms == {}
+
+
+def test_ledger_records_real_wire_format_compiles(tmp_path, monkeypatch):
+    """compile_count_delta from the real wire format drives the ledger (ORX-408)."""
+    monkeypatch.setattr(
+        "voxtream.backends.orion.runner.subprocess.run",
+        _fake_run(returncode=0, compile_count=3, wire_format="real"),
+    )
+    ledger = CompileLedger.create(planned=20, threshold=90)
+    runner = OrionRunner(ledger=ledger)
+    result = runner.eval_depth_frame(_make_request(tmp_path))
+    assert result.success is True
+    assert result.compile_count == 3
+    # Three fresh compiles recorded into the ledger (not zero).
+    assert ledger.successful == 3
+    assert ledger.cached == 0
 
 
 def test_ledger_records_compiles_on_success(tmp_path, monkeypatch):

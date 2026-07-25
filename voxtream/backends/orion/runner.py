@@ -95,8 +95,10 @@ _DEPTH_EVAL_TIMEOUT_S = 300
 #: collapse to ERR_WORKER_DIED; unknown positive codes default to ERR_EVAL_FAILED.
 _POSITIVE_EXIT_TO_ERROR: dict[int, OrionError] = {
     0: OrionError.OK,
+    1: OrionError.ERR_COMPILE_FAILED,
     2: OrionError.ERR_EVAL_FAILED,
     3: OrionError.ERR_BUDGET_EXHAUSTED,
+    4: OrionError.ERR_SURFACE_INVALID,
     7: OrionError.ERR_WORKER_DIED,
     8: OrionError.ERR_CANCELLED,
 }
@@ -256,6 +258,28 @@ def _read_evidence(path: Path) -> dict:
         return {}
     except json.JSONDecodeError:
         return {}
+
+
+def _extract_timing_ms(evidence: dict) -> dict:
+    """Pull the whole-frame latency stats the Orion depth-eval CLI emits.
+
+    The CLI writes a nested ``timing`` object whose percentile stats live under
+    ``timing.full_loop`` with ``_ms``-suffixed keys (``p50_ms``, ``p95_ms``,
+    ``p99_ms``, ``max_ms``, ``mean_ms``). Older evidence used a flat
+    ``timing_ms``/``timing`` block; accept those for back-compat. Returns the
+    stats as a flat dict with the ``_ms`` suffix preserved (matching what the
+    CLI's own ``stats_dict`` emits), so telemetry consumers can index
+    ``result.timing_ms["p99_ms"]`` reliably.
+    """
+    timing = evidence.get("timing") if isinstance(evidence.get("timing"), dict) else {}
+    full_loop = timing.get("full_loop") if isinstance(timing.get("full_loop"), dict) else {}
+    if full_loop:
+        return dict(full_loop)
+    # Back-compat: older evidence used a flat block under timing_ms or timing.
+    flat = evidence.get("timing_ms")
+    if not isinstance(flat, dict):
+        flat = timing
+    return dict(flat or {})
 
 
 # ---------------------------------------------------------------------------
@@ -437,10 +461,16 @@ class OrionRunner:
                 )
 
             evidence = _read_evidence(evidence_path)
-            compile_count = int(evidence.get("compile_count", 0))
-            timing_ms = dict(
-                evidence.get("timing_ms", evidence.get("timing", {})) or {}
+            # Wire-format keys the Orion depth-eval CLI actually emits:
+            #   compile_count_delta (int) — fresh compiles this invocation
+            #   timing.full_loop.{p50_ms,p95_ms,p99_ms,max_ms,mean_ms,...}
+            # Older evidence used a top-level `compile_count` and a flat
+            # `timing_ms`/`timing` block; accept those for back-compat.
+            compile_count = int(
+                evidence.get("compile_count_delta",
+                             evidence.get("compile_count", 0))
             )
+            timing_ms = _extract_timing_ms(evidence)
 
             # Persist evidence if a sink is configured; the temp copy below is
             # about to be removed by the finally block.

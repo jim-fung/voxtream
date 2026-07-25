@@ -267,9 +267,15 @@ class DepthAdapter:
 
         Returns the :class:`~voxtream.backends.orion.capability.CapabilityReport`
         or ``None`` when Orion is not requested or no runner is configured.
+        When :func:`select_depth_backend` has cached a more thorough probe
+        result (with orion_binary, export_manifest, cache_identity), it is
+        reused instead of re-probing.
         """
         if not self._enable_orion or self._runner is None:
             return None
+        cached = getattr(self, "_capability_cache", None)
+        if cached is not None:
+            return cached
         return probe_capability(export_manifest=None)
 
     @property
