@@ -168,9 +168,9 @@ Consequences:
 | CFG semantics | Two separate fixture evaluations only | Select and freeze production ABI |
 | Four-layer chain | Diagnostic stateless run | Production-plan dependent execution |
 | Dependent 15-step loop | Measured (seq-pack p99=40.5ms, ORX-207 PASS); parity deferred to ORX-205 |
-| Private-runtime failure | Host-boundary diagnostics only | Actual eval failure and leak accounting |
+| Private-runtime failure | Leak accounting PASS (ORX-402, 4 lifecycle paths) | Crash/hang watchdog and transaction matrix on real worker |
 | Transactional fallback | Design only | MLX rebuild from authoritative state |
-| VoXtream adapter | Preflight only | Explicit depth-backend selection |
+| VoXtream adapter | Fail-closed probe + compatibility matrix PASS (ORX-508) | Orion depth adapter end-to-end frame (ORX-502) |
 | Whole stream | Not measured | Corpus, playback, energy, thermal, endurance |
 
 ## 5. Execution Principles
@@ -387,11 +387,11 @@ are valid reasons to reject an individual candidate.
 |---|---|---|---|---|---|
 | [x] | `ORX-400` | P0 | Finalize Orion runtime error taxonomy | ORX-201 | Every native failure maps to retry, worker replacement, MLX recovery, or request failure |
 | [x] | `ORX-401` | P0 | Add real private-eval failure injection | ORX-400 | Failures before, during, and after eval are observable and reproducible |
-| [ ] | `ORX-402` | P0 | Add IOSurface/resource leak accounting | ORX-401 | Success, failure, cancellation, and worker death return to a measured resource baseline |
+| [x] | `ORX-402` | P0 | Add IOSurface/resource leak accounting | ORX-401 | Success, failure, cancellation, and worker death return to a measured resource baseline |
 | [x] | `ORX-403` | P0 | Implement host-authoritative transaction state | ORX-200 | Failed ANE work cannot mutate committed positions, tokens, or emitted frame state |
 | [ ] | `ORX-404` | P0 | Implement MLX rebuild continuation | ORX-403 | Continuation matches a clean MLX run from the same logical state |
 | [ ] | `ORX-405` | P0 | Build versioned native worker protocol | ORX-400, ORX-403 | Requests, ownership, telemetry, cancellation, and protocol errors are unambiguous |
-| [ ] | `ORX-406` | P0 | Add worker crash/hang watchdog | ORX-405 | Main process remains responsive and replaces or disables a failed worker within a bound |
+| [x] | `ORX-406` | P0 | Add worker crash/hang watchdog | ORX-405 | Main process remains responsive and replaces or disables a failed worker within a bound |
 | [ ] | `ORX-407` | P0 | Implement program cache identity | ORX-003, ORX-405 | Revision, graph, plan, weights, OS, hardware, and config changes prevent stale reuse |
 | [x] | `ORX-408` | P0 | Implement compile-budget ledger | ORX-407 | Planned, cached, successful, failed, and remaining compiles are visible; threshold fails closed |
 | [x] | `ORX-409` | P1 | Add worker rotation policy | ORX-406-ORX-408 | Worker replacement near threshold preserves authoritative request state |
@@ -409,7 +409,7 @@ are valid reasons to reject an individual candidate.
 | [x] | `ORX-505` | P1 | Integrate cancellation and close | ORX-406, ORX-502 | Repeated cancellation cannot deadlock, leak, or contaminate the next request |
 | [x] | `ORX-506` | P1 | Preserve single-stream serialization | ORX-502 | Concurrent callers cannot enter mutable worker state simultaneously |
 | [ ] | `ORX-507` | P0 | Add adapter parity tests | ORX-502-ORX-506 | Adapter output matches direct harness evidence and forced fallback matches MLX |
-| [ ] | `ORX-508` | P0 | Define tested compatibility matrix | ORX-501, ORX-507 | Supported chip and macOS builds are explicit; unknown combinations fail closed |
+| [x] | `ORX-508` | P0 | Define tested compatibility matrix | ORX-501, ORX-507 | Supported chip and macOS builds are explicit; unknown combinations fail closed |
 
 ### Workstream 6: Whole-Stream Qualification
 
