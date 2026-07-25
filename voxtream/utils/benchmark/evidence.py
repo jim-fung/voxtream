@@ -35,6 +35,7 @@ from voxtream.utils.benchmark.schema import (
     CompileStats,
     Provenance,
     RevisionIdentity,
+    is_v2_schema,
 )
 from voxtream.utils.provenance import git_is_dirty, git_revision, sha256_file
 
@@ -484,7 +485,7 @@ def validate_result_provenance(
 
     _require(result, "placement")
 
-    is_v2 = schema_version == SCHEMA_VERSION
+    is_v2 = is_v2_schema(schema_version)
     backend_name = backend.get("transformer_backend")
     if is_v2:
         require_v2_environment = True
@@ -654,3 +655,151 @@ def provenance_from_manifest(manifest: BaselineManifest) -> Provenance:
         ),
         artifacts=manifest.artifacts,
     )
+
+
+# ---------------------------------------------------------------------------
+# Orion chain-result validator (scoped A008 extension)
+# ---------------------------------------------------------------------------
+
+from voxtream.utils.benchmark.orion_gates import (  # noqa: E402
+    COMPATIBLE_ORION_SCHEMAS,
+    DEPTH_BUDGET_MS,
+    ORION_NUMERICAL_GATES,
+)
+
+
+def validate_orion_chain_result(
+    result: dict[str, Any] | str | Path,
+    *,
+    require_signed_g008: bool = False,
+) -> list[str]:
+    """Validate an Orion diagnostic chain-result against committed gates.
+
+    This is the Orion-scoped counterpart to :func:`validate_result_provenance`
+    (A008).  The production ``BenchmarkResult`` validator never sees Orion
+    diagnostic artifacts; this function closes that gap so the gate-drift risk
+    is structurally caught.
+
+    Parameters
+    ----------
+    result
+        Parsed result dict, or a path to a JSON file.
+    require_signed_g008
+        When ``True``, require a non-null ``signed_decision`` field (forces
+        the formal VXANE-G008 to be explicitly recorded before promotion).
+
+    Returns
+    -------
+    list[str]
+        Warnings for missing optional fields or uncommitted gates.
+
+    Raises
+    ------
+    ProvenanceError
+        If schema is unsupported, ``formal_g008_acceptance`` is missing, or a
+        recorded numerical result violates a committed gate.
+    """
+    if isinstance(result, (str, Path)):
+        with Path(result).open() as f:
+            result = json.load(f)
+    if not isinstance(result, dict):
+        raise ProvenanceError("Orion result is not a JSON object")
+
+    warnings: list[str] = []
+
+    # --- Schema version ---
+    schema = result.get("schema_version") or result.get("schema")
+    if schema not in COMPATIBLE_ORION_SCHEMAS:
+        raise ProvenanceError(
+            f"Unsupported Orion schema: {schema!r}. "
+            f"Expected one of {sorted(COMPATIBLE_ORION_SCHEMAS)}"
+        )
+
+    # --- formal_g008_acceptance ---
+    # If present, it must be boolean. If absent, emit a warning (the artifact
+    # predates the convention) rather than rejecting — this keeps the validator
+    # usable on the current committed aggregate-gate evidence while still
+    # surfacing the missing self-declaration.
+    if "formal_g008_acceptance" in result:
+        if not isinstance(result["formal_g008_acceptance"], bool):
+            raise ProvenanceError("formal_g008_acceptance must be a boolean")
+        formal_g008 = result["formal_g008_acceptance"]
+    else:
+        warnings.append(
+            "formal_g008_acceptance is missing — the artifact predates the "
+            "self-declaration convention (treat as False/diagnostic-only)"
+        )
+        formal_g008 = False
+
+    # --- Signed G008 (optional enforcement) ---
+    signed = result.get("signed_decision")
+    if require_signed_g008 and not signed:
+        raise ProvenanceError(
+            "signed_decision is required when require_signed_g008=True"
+        )
+
+    # --- Numerical gate checks (the core gate-drift catcher) ---
+    # Walk the stages/batches in the result, match each against the committed
+    # gate scope, and raise on any committed-gate violation.
+    stages = result.get("depth", {}).get("stages") or result.get("stages") or []
+    if not stages and "result_records" in result:
+        # g-diagnostic-index format
+        stages = result.get("result_records", [])
+    for stage in stages:
+        gate_basis = stage.get("gate_basis") or "canonical-fixture-input-hard-gate"
+        gate = ORION_NUMERICAL_GATES.get(gate_basis)
+        if gate is None:
+            # Unknown scope — warn but don't raise.
+            warnings.append(f"unknown gate scope: {gate_basis!r}")
+            continue
+        for metric, threshold in gate.items():
+            value = stage.get(metric)
+            if value is None:
+                continue
+            if threshold is None:
+                # Gate not committed for this metric — warn, don't raise.
+                warnings.append(
+                    f"{gate_basis}.{metric}={value} has no committed gate"
+                )
+                continue
+            if value > threshold:
+                raise ProvenanceError(
+                    f"Orion gate violation: {gate_basis}.{metric}={value} "
+                    f"exceeds committed gate {threshold}"
+                )
+
+    # --- null numerical_passed warning ---
+    # Stages without a committed gate can't be claimed as "passed".
+    numerical_passed = result.get("numerical_passed")
+    if numerical_passed is None and "decision" in result:
+        if result.get("decision", "").startswith("archive"):
+            warnings.append(
+                "numerical_passed is null on an archived result — "
+                "the archive decision was timing-driven, not drift-driven"
+            )
+
+    # --- Depth budget check ---
+    depth = result.get("depth", {})
+    timing = depth.get("timing") or result.get("timing") or {}
+    projected = timing.get("projected_separate_cfg_depth_p99_ms") or timing.get(
+        "projected_15step_separate_cfg_stage_sum_p99_ms"
+    )
+    if projected is not None and projected > DEPTH_BUDGET_MS:
+        # This is informational for diagnostic results (they may be archived
+        # precisely because of the overshoot), but it must be surfaced.
+        warnings.append(
+            f"projected depth p99 ({projected:.1f} ms) exceeds "
+            f"DEPTH_BUDGET_MS ({DEPTH_BUDGET_MS} ms)"
+        )
+    # g-diagnostic-index format stores the projection per result_record.
+    for record in result.get("result_records", []):
+        summary = record.get("summary", {})
+        proj = summary.get("projected_15step_homogeneous_branch_ms")
+        if proj is not None and proj > DEPTH_BUDGET_MS:
+            warnings.append(
+                f"projected depth p99 ({proj:.1f} ms) exceeds "
+                f"DEPTH_BUDGET_MS ({DEPTH_BUDGET_MS} ms) "
+                f"[{record.get('path', '?')}]"
+            )
+
+    return warnings

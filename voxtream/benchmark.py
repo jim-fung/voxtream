@@ -198,9 +198,11 @@ def _print_summary(result_json: str) -> None:
         rtf = agg.get("rtf", {})
         fi = agg.get("frame_interval", {})
         print(f"  First Packet Latency (request → first audio):")
-        print(f"    mean: {fpl.get('mean', 0):.1f} ms")
-        print(f"    min:  {fpl.get('min', 0):.1f} ms")
-        print(f"    max:  {fpl.get('max', 0):.1f} ms")
+        print(f"    warm mean: {fpl.get('warm_mean', 0):.1f} ms")
+        print(f"    warm min:  {fpl.get('warm_min', 0):.1f} ms")
+        print(f"    warm max:  {fpl.get('warm_max', 0):.1f} ms")
+        if "cold_ms" in fpl:
+            print(f"    cold:      {fpl.get('cold_ms', 0):.1f} ms (n={fpl.get('cold_n', 1)})")
         print()
         print(f"  RTF (lower = faster, <1.0 = real-time):")
         print(f"    mean: {rtf.get('mean', 0):.3f}")
@@ -403,5 +405,189 @@ def baseline(argv: list[str] | None = None) -> int:
             shutil.rmtree(layout.root, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# Orion evidence validator CLI
+# ---------------------------------------------------------------------------
+
+
+def validate_orion_evidence(argv: list[str] | None = None) -> int:
+    """CLI entry point: validate Orion diagnostic artifacts against committed gates.
+
+    Usage::
+
+        python -m voxtream.benchmark validate-orion-evidence <path.json> [...]
+
+    Exits non-zero if any artifact fails provenance or gate validation.
+    """
+    parser = argparse.ArgumentParser(
+        prog="voxtream-validate-orion-evidence",
+        description="Validate Orion diagnostic artifacts against committed gates (A008 extension).",
+    )
+    parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="One or more Orion chain-result JSON files to validate.",
+    )
+    parser.add_argument(
+        "--require-signed-g008",
+        action="store_true",
+        help="Require a non-null signed_decision on each artifact.",
+    )
+    args = parser.parse_args(argv)
+
+    from voxtream.utils.benchmark.evidence import (
+        ProvenanceError,
+        validate_orion_chain_result,
+    )
+
+    exit_code = 0
+    for path in args.paths:
+        try:
+            warnings = validate_orion_chain_result(
+                path, require_signed_g008=args.require_signed_g008
+            )
+            status = "PASS"
+            if warnings:
+                status = "PASS (with warnings)"
+            print(f"  {status}: {path}")
+            for w in warnings:
+                print(f"    warn: {w}")
+        except ProvenanceError as e:
+            print(f"  FAIL: {path}")
+            print(f"    error: {e}")
+            exit_code = 1
+    return exit_code
+
+
+# ---------------------------------------------------------------------------
+# Endurance / thermal measurement CLI
+# ---------------------------------------------------------------------------
+
+
+def endurance(argv: list[str] | None = None) -> int:
+    """CLI entry point: run a long-duration endurance/thermal measurement.
+
+    Usage::
+
+        python -m voxtream.benchmark endurance \\
+            --duration 60 --prompt path/to/prompt.wav --text "Hello world"
+
+        # 10-minute thermal run:
+        python -m voxtream.benchmark endurance --duration 600 \\
+            --prompt path/to/prompt.wav --text "Long text..."
+
+    Outputs a JSON result with frame distributions, thermal drift, and
+    optional underrun telemetry.  Must be run on the target M5 Pro.
+    """
+    import json as _json
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    parser = argparse.ArgumentParser(
+        prog="voxtream-endurance",
+        description="Long-duration endurance and thermal measurement (DoD §21).",
+    )
+    parser.add_argument("--duration", type=float, required=True, help="Duration in seconds.")
+    parser.add_argument("--prompt", type=str, required=True, help="Path to prompt audio.")
+    parser.add_argument("--text", type=str, required=True, help="Text to synthesize.")
+    parser.add_argument(
+        "--config", type=existing_file,
+        default=repo_root / "configs" / "generator.json",
+    )
+    parser.add_argument(
+        "--spk-rate-config", type=existing_file,
+        default=repo_root / "configs" / "speaking_rate.json",
+    )
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--transformer-backend", choices=["torch", "mlx"], default="mlx",
+    )
+    parser.add_argument("--quantize", type=int, default=32, help="Group size (MLX only).")
+    parser.add_argument("--quantize-bits", type=int, choices=[4, 8], default=4)
+    parser.add_argument(
+        "--output", type=Path, default=None,
+        help="Output JSON path (default: stdout summary only).",
+    )
+    parser.add_argument(
+        "--thermal-sampling-ms", type=int, default=1000,
+        help="Thermal state polling interval (ms).",
+    )
+    args = parser.parse_args(argv)
+
+    from voxtream.config import SpeechGeneratorConfig
+    from voxtream.generator import SpeechGenerator
+    from voxtream.utils.benchmark.endurance import run_endurance
+
+    with open(args.config) as f:
+        config = SpeechGeneratorConfig(**_json.load(f))
+    spk_rate_config = None
+    if Path(args.spk_rate_config).exists():
+        with open(args.spk_rate_config) as f:
+            spk_rate_config = _json.load(f)
+
+    set_seed()
+    generator = SpeechGenerator(
+        config,
+        spk_rate_config,
+        device=args.device,
+        transformer_backend=args.transformer_backend,
+        quantize=args.quantize,
+        quantize_bits=args.quantize_bits,
+    )
+
+    print(f"Starting {args.duration}s endurance run "
+          f"({args.transformer_backend}, quantize={args.quantize})...")
+    result = run_endurance(
+        generator,
+        prompt_audio_path=args.prompt,
+        text=args.text,
+        duration_sec=args.duration,
+        thermal_sampling_ms=args.thermal_sampling_ms,
+    )
+
+    fs = result.frame_stats_ms
+    print(f"\nEndurance result ({result.total_frames} frames, {result.duration_sec:.1f}s):")
+    print(f"  Frame p50:    {fs['p50']:.2f} ms")
+    print(f"  Frame p95:    {fs['p95']:.2f} ms")
+    print(f"  Frame p99:    {fs['p99']:.2f} ms")
+    print(f"  Frame max:    {fs['max']:.2f} ms")
+    print(f"  Deadline misses (>80 ms):  {result.frame_deadline_misses}")
+    print(f"  Rebuild candidates (>{REBUILD_FLAG_MULTIPLIER}x p99): {len(result.rebuild_candidates)}")
+    print(f"  RTF first 30s: {result.rtf_first_30s:.3f}")
+    print(f"  RTF last 30s:  {result.rtf_last_30s:.3f}")
+    print(f"  Thermal drift: {result.thermal_drift_pct:+.1f}%")
+    if result.peak_memory_mb is not None:
+        print(f"  Peak memory:   {result.peak_memory_mb:.0f} MB")
+    if result.underruns is not None:
+        print(f"  Underruns:     {result.underruns} ({result.underrun_samples} samples)")
+
+    if args.output:
+        args.output.write_text(_json.dumps(result.to_dict(), indent=2) + "\n")
+        print(f"\nWrote detailed result to {args.output}")
+
+    # Exit non-zero if any deadline was missed or any underrun occurred
+    # (DoD: 0 underruns after start, 0 frames > 80 ms).
+    failed = False
+    if result.frame_deadline_misses > 0:
+        print(f"\nFAIL: {result.frame_deadline_misses} frames exceeded the 80 ms deadline.")
+        failed = True
+    if result.underruns is not None and result.underruns > 0:
+        print(f"\nFAIL: {result.underruns} playback underruns detected.")
+        failed = True
+    return 1 if failed else 0
+
+
+REBUILD_FLAG_MULTIPLIER = 2.0  # re-exported for the CLI summary line
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    # Dispatch subcommands: bare invocation runs the standard benchmark;
+    # "endurance" and "validate-orion-evidence" route to their CLIs.
+    _sub = sys.argv[1] if len(sys.argv) > 1 else None
+    if _sub == "endurance":
+        sys.exit(endurance(sys.argv[2:]))
+    elif _sub == "validate-orion-evidence":
+        sys.exit(validate_orion_evidence(sys.argv[2:]))
+    else:
+        sys.exit(main())

@@ -18,10 +18,18 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-SCHEMA_VERSION = "2.0.0"
+SCHEMA_VERSION = "2.1.0"
 
 V1_SCHEMA_VERSION = "1.0.0"
-COMPATIBLE_VERSIONS = {V1_SCHEMA_VERSION, SCHEMA_VERSION}
+# 2.0.0 results remain readable (back-compatible) but the aggregate.fpl_ms
+# keys changed from mean/min/max to warm_*/cold_* in 2.1.0.  Consumers reading
+# 2.0.0 results should still use the old keys; 2.1.0 emitters use the new keys.
+COMPATIBLE_VERSIONS = {V1_SCHEMA_VERSION, "2.0.0", SCHEMA_VERSION}
+
+
+def is_v2_schema(schema_version: str) -> bool:
+    """Return True for any 2.x schema version (2.0.0 or 2.1.0)."""
+    return schema_version != V1_SCHEMA_VERSION and schema_version in COMPATIBLE_VERSIONS
 
 
 # ---------------------------------------------------------------------------

@@ -76,6 +76,8 @@ class SpeechGenerator:
         if quantize_bits not in {4, 8}:
             raise ValueError("quantize_bits must be 4 or 8")
 
+        self._warn_unquantized_mlx(transformer_backend, quantize)
+
         self.compile = compile
         self.quantize = quantize
         self.quantize_bits = quantize_bits
@@ -185,6 +187,27 @@ class SpeechGenerator:
         self._mimi_stream_ctx = None
         self._mimi_streaming_started = False
 
+        # In-memory prompt cache: avoids re-encoding the same prompt audio on
+        # warm requests (the PRD's ≤250 ms warm first-packet target).  Keyed by
+        # (path, mtime, device, dtype, enhance_prompt, apply_vad).
+        self._prompt_cache: dict[tuple, tuple] = {}
+        self._prompt_cache_enabled = getattr(config, "cache_prompt", False)
+
+    def _warn_unquantized_mlx(self, transformer_backend: str, quantize: int) -> None:
+        """Warn when MLX runs without the benchmarked INT4 group-32 config.
+
+        There are legitimate research reasons to run fp16 MLX (parity
+        baselines), so this is a visibility warning, not a hard error.
+        """
+        if transformer_backend == "mlx" and not quantize:
+            self.logger.warning(
+                "MLX backend is running unquantized (quantize=0). The "
+                "benchmarked production config is INT4 group-32 "
+                "(VOXTREAM_QUANTIZE=32 VOXTREAM_QUANTIZE_BITS=4). "
+                "Unquantized inference uses ~2-4x more memory and is "
+                "slower. Set quantize=32 to silence this warning."
+            )
+
     def _ensure_mimi_streaming(self, batch_size: int = 1) -> None:
         """
         Initialize Mimi streaming once and reuse the compiled state across streams.
@@ -265,18 +288,57 @@ class SpeechGenerator:
         )
 
         with _req_stage("prompt_prep"):
-            (
-                mimi_codes,
-                spk_embedding,
-                prompt_phone_tokens,
-                prompt_phone_tokens_to_embed,
-                punct_del_indices,
-            ) = prepare_prompt(
-                prompt_audio_path=prompt_audio_path,
-                **self.ctx.prompt_kwargs(
-                    enhance_prompt=enhance_prompt, apply_vad=apply_vad
-                ),
-            )
+            prompt_key = None
+            if self._prompt_cache_enabled:
+                try:
+                    stat = prompt_audio_path.stat()
+                    prompt_key = (
+                        str(prompt_audio_path),
+                        stat.st_mtime_ns,
+                        str(self.ctx.device),
+                        str(self.ctx.dtype),
+                        enhance_prompt,
+                        apply_vad,
+                    )
+                    cached = self._prompt_cache.get(prompt_key)
+                except OSError:
+                    cached = None
+                if cached is not None:
+                    (
+                        mimi_codes,
+                        spk_embedding,
+                        prompt_phone_tokens,
+                        prompt_phone_tokens_to_embed,
+                        punct_del_indices,
+                    ) = cached
+                else:
+                    result_tuple = prepare_prompt(
+                        prompt_audio_path=prompt_audio_path,
+                        **self.ctx.prompt_kwargs(
+                            enhance_prompt=enhance_prompt, apply_vad=apply_vad
+                        ),
+                    )
+                    self._prompt_cache[prompt_key] = result_tuple
+                    (
+                        mimi_codes,
+                        spk_embedding,
+                        prompt_phone_tokens,
+                        prompt_phone_tokens_to_embed,
+                        punct_del_indices,
+                    ) = result_tuple
+            else:
+                (
+                    mimi_codes,
+                    spk_embedding,
+                    prompt_phone_tokens,
+                    prompt_phone_tokens_to_embed,
+                    punct_del_indices,
+                ) = prepare_prompt(
+                    prompt_audio_path=prompt_audio_path,
+                    **self.ctx.prompt_kwargs(
+                        enhance_prompt=enhance_prompt, apply_vad=apply_vad
+                    ),
+                )
 
         phone_emb_indices = prompt_phone_tokens_to_embed
 

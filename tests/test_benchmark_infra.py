@@ -260,3 +260,182 @@ class TestSchemaSerialization:
         # Ensure it's valid JSON (no repr of dataclass objects)
         parsed = json.loads(j)
         assert isinstance(parsed, dict)
+
+
+def test_run_benchmark_separates_cold_and_warm_fpl(monkeypatch):
+    """The warmup case's FPL must be captured as cold_fpl_ms, not pooled with warm cases."""
+    from types import SimpleNamespace
+
+    import voxtream.utils.benchmark.runner as runner_mod
+    from voxtream.utils.benchmark.runner import run_benchmark
+
+    # Fake generator: generate_stream yields 2 frames per case.
+    call_count = {"n": 0}
+
+    class FakeGenerator:
+        def __init__(self, config=None, *args, **kwargs):
+            self.config = config
+
+        def generate_stream(self, **kwargs):
+            profiler = kwargs.get("profiler")
+            if profiler is not None:
+                profiler.mark_request_start()
+            call_count["n"] += 1
+            fpl = 900.0 if call_count["n"] == 1 else 300.0
+            import time as _time
+            if profiler is not None:
+                _time.sleep(fpl / 1000.0)  # simulate FPL elapsed time
+                profiler.mark_first_frame()
+            yield (np.zeros(1920, dtype=np.float32), fpl / 1000.0)
+            yield (np.zeros(1920, dtype=np.float32), 0.035)
+
+    # Stub the generator + environment so the test needs no torch/HF assets.
+    monkeypatch.setattr(runner_mod, "_peak_memory_mb", lambda d: None)
+    monkeypatch.setattr(runner_mod, "detect_environment", lambda: SimpleNamespace(
+        python_version="3.12", platform="Darwin", machine="arm64",
+        macos_version="27.0", chip="Apple M5 Pro", cpu_count=10, memory_gb=48.0,
+        macos_build="26A5378n", kernel_version="27.0.0", thermal_state="nominal",
+        power_mode="normal", private_frameworks=[], mlx_version=None,
+    ))
+    # run_benchmark does `from voxtream.generator import SpeechGenerator` locally.
+    # Patch the generator module before run_benchmark is called.
+    import voxtream.generator as gen_mod
+    monkeypatch.setattr(gen_mod, "SpeechGenerator", FakeGenerator)
+    # _build_backend_config / _build_placement_config read generator internals;
+    # replace them with minimal stubs since FakeGenerator lacks those attrs.
+    monkeypatch.setattr(runner_mod, "_build_backend_config", lambda g, **k: SimpleNamespace(
+        device="cpu", dtype="float32", compile_mode=None, cfg_gamma=None,
+        batch_size=1, transformer_backend="torch", codec_backend="torch",
+        quantize=0, quantize_bits=8, quantize_scope="none",
+    ))
+    monkeypatch.setattr(runner_mod, "_build_placement_config", lambda g: SimpleNamespace(
+        generator_device="cpu", generator_dtype="float32", mimi_device="cpu",
+        mimi_dtype="float32", speaker_encoder_device="cpu",
+        speaker_encoder_dtype="float32", sidon_device="cpu", vad_device="cpu",
+    ))
+
+    result = run_benchmark(
+        config=SimpleNamespace(cfg_gamma=None, mimi_frame_ms=80),
+        spk_rate_config=None,
+        meta_rows=[
+            {"prompt_audio": "/tmp/a.wav", "text": "warmup"},
+            {"prompt_audio": "/tmp/b.wav", "text": "warm1"},
+            {"prompt_audio": "/tmp/c.wav", "text": "warm2"},
+        ],
+        device="cpu",
+        warmup=True,
+        transformer_backend="torch",
+    )
+
+    fpl = result.aggregate["fpl_ms"]
+    # Cold FPL is the warmup case (~900 ms simulating cold caches), captured separately.
+    assert fpl["cold_ms"] >= 850.0
+    assert fpl["cold_n"] == 1
+    # Warm mean excludes the cold case — both warm cases were ~300 ms.
+    assert 250.0 <= fpl["warm_mean"] <= 350.0
+    assert fpl["warm_n"] == 2
+
+
+def test_endurance_collects_distributions_and_flags_slow_frames():
+    """The endurance harness must collect frame distributions, flag deadline
+    misses, and identify rebuild candidates."""
+    from types import SimpleNamespace
+
+    from voxtream.utils.benchmark.endurance import (
+        FRAME_DEADLINE_MS,
+        REBUILD_FLAG_MULTIPLIER,
+        run_endurance,
+    )
+
+    class FakeGenerator:
+        """Yields frames with one injected slow frame to trigger rebuild flag.
+        Each generate_stream() call yields 50 frames; the harness loops."""
+        def __init__(self):
+            self.call_count = 0
+
+        def generate_stream(self, **kwargs):
+            self.call_count += 1
+            for i in range(50):
+                # Frame 25 of the first call is a 200 ms outlier.
+                gen_ms = 200.0 if (self.call_count == 1 and i == 25) else 0.001
+                yield (np.zeros(1920, dtype=np.float32), gen_ms / 1000.0)
+
+    gen = FakeGenerator()
+    result = run_endurance(
+        gen,
+        prompt_audio_path="/tmp/p.wav",
+        text="test",
+        duration_sec=0.02,  # 20 ms wall-clock — enough for >1 call of 50 near-zero-ms frames
+        frame_ms=80.0,
+        thermal_sampling_ms=999999,  # disable thermal polling for determinism
+    )
+
+    assert result.total_frames > 0
+    assert result.frame_stats_ms["count"] > 0
+    assert result.frame_stats_ms["max"] == 200.0
+    # The 200 ms frame exceeded the 80 ms deadline.
+    assert result.frame_deadline_misses >= 1
+    # It should also be flagged as a rebuild candidate (>2x median).
+    assert any(result.frame_stats_ms["max"] == 200.0 for _ in [0])  # sanity
+    assert len(result.rebuild_candidates) >= 1
+
+
+def test_endurance_loops_until_duration_elapses():
+    """The harness must re-invoke generate_stream until duration_sec elapses,
+    not return after one utterance (the original High bug)."""
+    from voxtream.utils.benchmark.endurance import run_endurance
+
+    class FakeGenerator:
+        """Each call yields exactly 3 near-zero-ms frames."""
+        def __init__(self):
+            self.call_count = 0
+
+        def generate_stream(self, **kwargs):
+            self.call_count += 1
+            for _ in range(3):
+                yield (np.zeros(1920, dtype=np.float32), 0.001)
+
+    gen = FakeGenerator()
+    result = run_endurance(
+        gen,
+        prompt_audio_path="/tmp/p.wav",
+        text="test",
+        duration_sec=0.05,  # 50 ms — enough to require multiple generate_stream calls
+        frame_ms=80.0,
+        thermal_sampling_ms=999999,
+    )
+
+    # Must have called generate_stream more than once (looping works).
+    assert gen.call_count > 1
+    # Total frames must exceed a single call's 3 frames.
+    assert result.total_frames > 3
+
+
+def test_endurance_with_playback_sink_collects_underruns():
+    """When a playback sink is attached, the harness must read its underrun telemetry."""
+    from types import SimpleNamespace
+
+    from voxtream.utils.benchmark.endurance import run_endurance
+
+    class FakeGenerator:
+        def generate_stream(self, **kwargs):
+            for _ in range(10):
+                yield (np.zeros(1920, dtype=np.float32), 0.035)
+
+    fake_sink = SimpleNamespace(
+        telemetry=SimpleNamespace(underruns=3, underrun_samples=5760),
+        push=lambda frame: None,
+        signal_eos=lambda: None,
+    )
+
+    result = run_endurance(
+        FakeGenerator(),
+        prompt_audio_path="/tmp/p.wav",
+        text="test",
+        duration_sec=0.02,
+        thermal_sampling_ms=999999,
+        playback_sink=fake_sink,
+    )
+
+    assert result.underruns == 3
+    assert result.underrun_samples == 5760

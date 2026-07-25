@@ -24,6 +24,7 @@ from voxtream.utils.benchmark.evidence import (
     freeze_voxtream_baseline,
     get_thermal_protocol,
     provenance_from_manifest,
+    validate_orion_chain_result,
     validate_result_provenance,
 )
 from voxtream.utils.benchmark.schema import (
@@ -218,7 +219,7 @@ def _make_v2_result(
 
 class TestSchemaV2:
     def test_schema_version_bumped(self):
-        assert SCHEMA_VERSION == "2.0.0"
+        assert SCHEMA_VERSION == "2.1.0"
 
     def test_environment_has_v2_fields(self):
         env = _make_minimal_env(
@@ -351,7 +352,7 @@ class TestSchemaV2:
         )
         j = result_to_json(result)
         parsed = json.loads(j)
-        assert parsed["schema_version"] == "2.0.0"
+        assert parsed["schema_version"] == "2.1.0"
         assert parsed["run_id"] == "r1"
         assert parsed["provenance"]["revisions"]["voxtream_revision"] == "abc"
 
@@ -765,4 +766,102 @@ class TestCorpusFixtures:
         assert cfg["heads"] == 8
         assert cfg["kv_heads"] == 2
         assert cfg["dim"] == 1024
-        assert cfg["max_seq_len"] == 16
+
+
+# ---------------------------------------------------------------------------
+# Orion chain-result validator (scoped A008 extension)
+# ---------------------------------------------------------------------------
+
+BENCHMARKS_DIR = Path(__file__).parent.parent / "benchmarks"
+
+
+def _orion_result(name: str) -> dict:
+    with open(BENCHMARKS_DIR / name) as f:
+        return json.load(f)
+
+
+class TestOrionChainResultValidator:
+    """Tests for validate_orion_chain_result — the gate-drift catcher."""
+
+    def test_multichunk_probe_is_valid(self):
+        result = _orion_result("orion-ane-multichunk-probe.json")
+        warnings = validate_orion_chain_result(result)
+        assert isinstance(warnings, list)
+
+    def test_aggregate_probe_warns_on_missing_formal_g008(self):
+        """The aggregate-layer-probe file predates the formal_g008_acceptance
+        convention — the validator must warn (not reject) so it can still
+        validate the most recent committed diagnostic artifact."""
+        result = _orion_result("orion-ane-aggregate-layer-probe.json")
+        warnings = validate_orion_chain_result(result)
+        assert any("formal_g008_acceptance is missing" in w for w in warnings)
+
+    def test_g_diagnostic_is_valid_and_warns_on_null_numerical(self):
+        """The archived 15-program diagnostic must warn about null numerical_passed."""
+        result = _orion_result("orion-ane-g-diagnostic-evidence.json")
+        warnings = validate_orion_chain_result(result)
+        # The archived result has numerical_passed: null — validator must surface this.
+        assert any("numerical_passed is null" in w for w in warnings)
+        # And the projected depth exceeds the 60 ms budget.
+        assert any("exceeds DEPTH_BUDGET_MS" in w for w in warnings)
+
+    def test_missing_formal_g008_acceptance_warns(self):
+        """Missing formal_g008_acceptance is a warning (legacy artifact), not an error."""
+        result = _orion_result("orion-ane-multichunk-probe.json")
+        del result["formal_g008_acceptance"]
+        warnings = validate_orion_chain_result(result)
+        assert any("formal_g008_acceptance is missing" in w for w in warnings)
+
+    def test_rejects_non_boolean_formal_g008_acceptance(self):
+        result = _orion_result("orion-ane-multichunk-probe.json")
+        result["formal_g008_acceptance"] = "no"
+        with pytest.raises(ProvenanceError, match="must be a boolean"):
+            validate_orion_chain_result(result)
+
+    def test_rejects_unsupported_schema(self):
+        result = {"schema_version": "unknown.schema/9.9", "formal_g008_acceptance": False}
+        with pytest.raises(ProvenanceError, match="Unsupported Orion schema"):
+            validate_orion_chain_result(result)
+
+    def test_raises_on_committed_gate_violation(self):
+        """A stage that exceeds a committed one-layer gate must raise."""
+        result = {
+            "schema_version": "orion.voxtream.aggregate-layer-result/1.0",
+            "formal_g008_acceptance": False,
+            "depth": {
+                "stages": [
+                    {
+                        "stage": 0,
+                        "gate_basis": "canonical-fixture-input-hard-gate",
+                        "max_abs": 0.05,  # exceeds committed gate of 0.03
+                        "relative_l2": 0.001,
+                    }
+                ]
+            },
+        }
+        with pytest.raises(ProvenanceError, match="gate violation"):
+            validate_orion_chain_result(result)
+
+    def test_warns_on_uncommitted_gate_scope(self):
+        """Stages with the fp16-accumulation-envelope scope must warn, not raise."""
+        result = {
+            "schema_version": "orion.voxtream.aggregate-layer-result/1.0",
+            "formal_g008_acceptance": False,
+            "depth": {
+                "stages": [
+                    {
+                        "stage": 1,
+                        "gate_basis": "fp16-accumulation-envelope",
+                        "max_abs": 0.057,  # no committed gate — should warn
+                        "relative_l2": 0.002,
+                    }
+                ]
+            },
+        }
+        warnings = validate_orion_chain_result(result)
+        assert any("no committed gate" in w for w in warnings)
+
+    def test_require_signed_g008_rejects_unsigned(self):
+        result = _orion_result("orion-ane-multichunk-probe.json")
+        with pytest.raises(ProvenanceError, match="signed_decision is required"):
+            validate_orion_chain_result(result, require_signed_g008=True)

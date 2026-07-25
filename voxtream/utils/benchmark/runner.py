@@ -269,15 +269,22 @@ def run_benchmark(
     cases: list[CaseMetrics] = []
     frame_samples_ms: list[float] = []
     start_idx = 1 if warmup else 0
+    cold_fpl_ms: float | None = None
 
     for idx, row in enumerate(meta_rows):
         if idx < start_idx:
-            # Warm-up
-            for _ in generator.generate_stream(
-                prompt_audio_path=Path(row["prompt_audio"]),
-                text=text_generator(row["text"]) if text_mode == "streaming" else row["text"],
-            ):
-                pass
+            # Warm-up: run the case but capture its first-packet latency as the
+            # cold-FPL sample (cold caches, cold Mimi streaming context).  All
+            # other metrics are discarded; frame stats are not pooled.
+            warmup_metrics, _profiler, _gen_times = _run_single_case(
+                generator=generator,
+                prompt_audio=row["prompt_audio"],
+                text=row["text"],
+                case_id="case-warmup",
+                text_mode=text_mode,
+                device=resolved_device,
+            )
+            cold_fpl_ms = warmup_metrics.request_to_first_packet_ms
             continue
 
         case_id = f"case-{idx:03d}"
@@ -295,11 +302,17 @@ def run_benchmark(
     # Aggregate across cases
     aggregate: dict[str, Any] = {}
     if cases:
-        aggregate["fpl_ms"] = {
-            "mean": float(np.mean([c.request_to_first_packet_ms for c in cases])),
-            "min": float(np.min([c.request_to_first_packet_ms for c in cases])),
-            "max": float(np.max([c.request_to_first_packet_ms for c in cases])),
+        warm_fpl = [c.request_to_first_packet_ms for c in cases]
+        fpl_entry: dict[str, Any] = {
+            "warm_mean": float(np.mean(warm_fpl)),
+            "warm_min": float(np.min(warm_fpl)),
+            "warm_max": float(np.max(warm_fpl)),
+            "warm_n": len(warm_fpl),
         }
+        if cold_fpl_ms is not None:
+            fpl_entry["cold_ms"] = cold_fpl_ms
+            fpl_entry["cold_n"] = 1
+        aggregate["fpl_ms"] = fpl_entry
         aggregate["rtf"] = {
             "mean": float(np.mean([c.rtf for c in cases])),
             "min": float(np.min([c.rtf for c in cases])),
