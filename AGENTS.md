@@ -95,22 +95,32 @@ The Orion direct-ANE runtime lives at `/Users/dekal/tooling/Orion` and is fully 
 - **Legacy compile path (diagnostic only):** the aggregate-layer probe (`tests/test_voxtream_aggregate_layer_ane.m`) bypasses plan validation via raw `wdict()` + `rewrite_blob_refs()`. This is the diagnostic format the G009 contract is meant to replace.
 - **VoXtream-specific tests:** `tests/test_voxtream_depth_ane.m`, `test_voxtream_depth_chain_ane.m`, `test_voxtream_multichunk_blob_ane.m`, `test_voxtream_aggregate_layer_ane.m`, `test_voxtream_aggregate_plan_verified.m` (G009 production path), `test_voxtream_g008_failure_injection.m` (G008 reliability), `test_voxtream_depth_loop_ane.m` (Epic I depth loop). Each consumes ANE compile budget except the failure-injection test (zero-compile mode).
 
-### Orion depth loop result (2026-07-25): SEQ-PACK PASSES — production-track
+### Orion depth backend (2026-07-26): foundation done, real recurrence being built — seq-pack evidence was overstated
 
-**Seq-pack is the winner.** The 15-step dependent sequence-packed depth loop measured **p99=32.0ms** on M5 Pro — well under the 60ms budget, halving the separate-eval p99=70.8ms. All 5 gates PASS (parity max_abs=0.015625, rel_l2=0.000421, deterministic, finite, budget-safe). CFG ABI frozen as `orion.cfg.sequence-pack/1.0`. Evidence: `benchmarks/orion-ane-seqpack-loop-evidence.json`.
+**Honest current state.** The runtime-safety + compiler foundations are complete and retained (transaction state, compile ledger, watchdog, leak accounting, capability probe, compatibility matrix, protocol versioning, cache identity, CFG ABI documents). What is **not** done: a real 15-step autoregressive token loop running end-to-end on the ANE.
 
-**Channel-pack (ORX-102) is RETIRED** — failed at the full depth-layer graph via the raw compile path. Sequence-pack superseded it. Do not cite ORX-102 as a working candidate.
+**ORX-005 correction (2026-07-26, commit `ac4c1f9`).** The previous "seq-pack 5/5 gates PASS, p99=32.0ms production-track" claim was **withdrawn — Evidence Validator returned FAIL-correctness / UNKNOWN**. The native test `/Users/dekal/tooling/Orion/tests/test_voxtream_seqpack_depth_loop_ane.m`:
+- aliases `layer_programs[1..3] = layer_programs[0]` (layers 1-3 use layer-0 weights, no patch);
+- reuses a fixed `chain[0]` across all 15 nominal steps (no prefix feedback);
+- performs **no** audio_head projection, CFG combine, argmax, token sampling, or embedding lookup;
+- parity covers only layer-0 logical slots `[0,16)`;
+- final norm is optional/raw and uses a seq=32 graph on seq=64 surfaces;
+- reports 75 evaluations when final norm exists, not the widely cited 60;
+- has empty `step_records` and null graph/plan/weight identities.
 
-**PRD v2 (2026-07-25):** the execution PRD was rewritten Orion-first (`docs/orion-ane-backend-execution-prd.md` §2-§3). Orion is the primary depth backend on supported Apple Silicon; MLX is a peer backend. The foundation (runtime safety, CFG ABI, transaction state, leak accounting, watchdog, cache identity, capability probe, compat matrix) is **complete** — 43/60 in-scope tasks = 72%.
+So the 32ms figure is **diagnostic fixed-input/layer-0 topology timing only** — it is neither a dependent 15-token loop nor evidence that the 60ms budget passes. Do **not** cite it as a production-loop or budget result. The full correction record is `docs/orion-ane-orx-decision-005.md`; both repos must use decision ID `ORX-005` for this correction.
 
-**The one systemic blocker (PRD §3):** `orion depth-eval` emits only final-norm hidden states, NOT the 15 sampled tokens. Until it emits tokens, every Orion frame falls back to MLX. The critical path is six tasks:
-- **A1** (Orion, 0 compiles): depth-eval emits `tokens_cond.bin`/`tokens_uncond.bin` via host-side audio_head matmul (Accelerate) + CFG combine + argmax.
-- **A2** (Orion, 0 compiles): depth-eval accepts `--protocol-version N` and echoes it in evidence JSON — closes the ORX-405 integration break (the current CLI rejects unknown flags with exit 1, so the runner's `--protocol-version 1` fails immediately).
-- **A3** (Orion, ≤3 compiles): `depth-eval --cfg-abi seqpack` (60 evals/frame, 32ms) using `orion_frontend_voxtream_depth_probe_seq_pack_adapter` + the seqpack export.
-- **A4-A6** (VoXtream, 0 compiles): runner consumes tokens (`_extract_tokens` stub already waits), adapter produces real frames (ORX-502 made real), parity test vs MLX (ORX-507).
-- Route any compile-consuming run through `voxtream-ane-budget-gatekeeper`.
+**Channel-pack (ORX-102) is RETIRED** — failed at the full depth-layer graph. Sequence-pack is **compiler-viable** (the plan-verified compile path with real export weights did pass for layer 0, ORX-103), but the *full packed loop* is unproven and seq-pack is deferred until after the separate-CFG full-prefix baseline qualifies.
 
-**Next session:** A1 + A2 (Orion-side C, no compiles) unblock A4-A6 (Python glue). A3 wins latency. Then §4 whole-stream qualification (B1-B9, gated on A5).
+**What the experiment is now — in-flight work (build, not more research).** Implementing the real backend end-to-end. Order:
+1. **A2 — Protocol break fix (Orion C, 0 compiles).** `apps/cli/commands/depth_eval.m` parses `--protocol-version N`, `--protocol-info`, and echoes numeric `protocol_version` in evidence JSON. Closes the ORX-405 integration break (current CLI rejects unknown flags with exit 1).
+2. **A1 — Real recurrence in `depth-eval` (Orion C, the actual work).** Accept `last_hidden_cond/uncond` + `c0_token` + `cfg_gamma` + `audio_embeddings` path. Compile **four real layer programs + final norm** (no aliasing; M5 Pro has no practical compile limit, not conserving them). Run the real 15-step loop: build prefix `[last_hidden, c0_embed]`, pack into slots `0..i`, zero-pad, run 4 layers + final norm, read position `i`, GEMV via `cblas_sgemv` (Accelerate already linked) against `audio_head[i-1]`, CFG combine `cond*γ + (1-γ)*uncond` (γ=3.0 default), argmax, look up `audio_embeddings[token + i*2050]`, append to both branches. Write `tokens.bin` (15 LE int32) — one authoritative CFG-combined token sequence. Uses host-side full-prefix recomputation; no KV-cache ABI needed.
+3. **A4/A5 — Wire Python (VoXtream, 0 compiles).** `runner.py` writes `last_hidden`, `c0`, `audio_embeddings_path`; reads `tokens.bin`. `adapter.py`'s `_extract_tokens` already handles the case — wire it to fire on success instead of falling back to MLX.
+4. **Iterate** until tokens match MLX within tolerance.
+
+**The real blocker (was hidden behind the overstated claim):** a real loop needs `audio_embeddings.weight [32800,1024]` for token feedback — the current depth export has `audio_head` but **not** the embeddings table. Load it from the full checkpoint at `/Users/dekal/.cache/huggingface/hub/models--herimor--voxtream2/blobs/...` (manifest key `source.checkpoint.path` in `depth_export.manifest.json`).
+
+**Frozen invariants still stand (ORX-001):** G009 parity thresholds (max_abs ≤ 0.03, rel_l2 ≤ 0.005 per layer; depth-loop rel_l2 ≤ 0.01; token agreement ≥ 0.95); plan-verified production compile path only; zero steady-state compiles; host-authoritative state; no failed-frame audio; truthful placement; bounded redesign.
 
 **Decision (ORX-001, 2026-07-25): UN-ARCHIVE.** The execution PRD (`docs/orion-ane-backend-execution-prd.md`) supersedes the prior auto-archive policy (VXANE-M006). A latency miss opens a bounded redesign record, not a program stop. `docs/orion-ane-orx-decision-001.md` records the decision; invariants that cannot regress are listed there. The leading redesign candidate is **channel-packed CFG** (halves ANE evaluations; PRD §6.3 ordering item 3), with sequence-packing and 4-layer fusion as fallbacks. G009 (production-path multi-chunk BLOBFILE contract) still stands — the failure is latency, not correctness.
 
@@ -122,14 +132,15 @@ The Orion direct-ANE runtime lives at `/Users/dekal/tooling/Orion` and is fully 
 
 **Channel-pack is retired** at 2048 channels (ORX-003 failed-design). Seq-pack is the leading ABI candidate.
 
-**ORX-207 seq-pack timing (2026-07-25): 31.3ms projected — WITHIN BUDGET.**
+**ORX-207 seq-pack timing (2026-07-25): diagnostic projection only — NOT a budget result.**
 Per-eval latency of the seq-pack depth-layer at seq=64: mean=0.492ms, p99=0.521ms.
-Projected full loop (60 evals): p99=31.3ms — 48% under the 60ms budget with 28.7ms
-headroom. Compare: separate-eval (120 evals) was p99=70.8ms (over budget by 18%).
-Seq-pack HALVES the eval count at comparable per-eval latency. This solves the Epic I
-depth-loop miss. Orion commit 622878d. Evidence: `VOXTREAM_DEPTH_EXPORT=<seqpack> ./build/tests/test_voxtream_seqpack_timing`.
+The 31.3ms "full loop" number is `per_eval × 60` **arithmetic projection from independent
+evaluations** — it is not a measurement of a dependent 15-token loop and cannot establish
+that the 60ms budget passes. The actual separate-eval measured loop (with real per-step
+work but still fixed inputs) was p99=70.8ms (over budget). Seq-pack's full-loop latency
+is **Unknown** until a real recurrence loop is built (see ORX-005 above). Orion commit 622878d. Evidence: `VOXTREAM_DEPTH_EXPORT=<seqpack> ./build/tests/test_voxtream_seqpack_timing`.
 
-**Deferred:** the real seq-pack depth-loop measurement (ORX-207) + boundary reduction (ORX-300..307) which require live-ANE budget; long endurance/corpus qualification (ORX-601..609).
+**Deferred:** the real seq-pack depth-loop measurement (ORX-207) + boundary reduction (ORX-300..307) which require a qualified full-prefix baseline first; long endurance/corpus qualification (ORX-601..609).
 
 ### G009 multi-chunk BLOBFILE contract (VoXtream-side)
 
