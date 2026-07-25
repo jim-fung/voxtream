@@ -1,0 +1,99 @@
+# Repository Agent Guide
+
+## Hindsight Memory
+
+Use the local Hindsight server proactively to preserve continuity across sessions.
+
+- Server: `http://localhost:8888`
+- Bank: `voxtream`
+- Never store secrets, credentials, access tokens, private keys, passwords, or regulated personal data.
+- Use the installed Hindsight skills and their helper scripts. Do not hand-write API requests when a helper is available.
+
+### Recall Before Work
+
+At the start of any non-trivial task, recall relevant project knowledge before planning or editing. Recall again when encountering unfamiliar architecture, prior decisions, hardware behavior, benchmark results, or historical context.
+
+Load the `recall` skill and query the `voxtream` bank through:
+
+```bash
+~/.agents/skills/recall/scripts/hindsight.sh recall \
+  "<specific natural-language question>" \
+  --bank voxtream
+```
+
+Use a high retrieval budget for architectural or historical questions. Treat recalled content as context to verify against the current worktree, not as a substitute for reading current code.
+
+### Reflect Before Decisions
+
+Use Hindsight reflection before consequential or ambiguous decisions, including:
+
+- changing model semantics, tensor layouts, cache behavior, or streaming contracts;
+- choosing between Torch, MLX, MPS, CUDA, or Orion/ANE approaches;
+- interpreting benchmark, quality, parity, or hardware evidence;
+- changing a PRD milestone, acceptance gate, stop condition, or architectural direction;
+- revisiting an approach that may already have been tested or rejected.
+
+Load the `reflect` skill and ask a focused question grounded in the `voxtream` bank. Verify the resulting synthesis against source files and current evidence before acting.
+
+### Retain During and After Work
+
+Retain durable learnings whenever work produces information future agents would benefit from. Do this after meaningful discoveries and again at the end of a substantial task. Useful memories include:
+
+- user intent, product behavior, and operational workflows;
+- architectural contracts, tensor shapes, cache semantics, and component ownership;
+- decisions and their alternatives, rationale, dependencies, and stop conditions;
+- reproduced bugs, root causes, failed approaches, and hardware/compiler constraints;
+- benchmark commands, environment identity, results, limitations, and evidence paths;
+- commits, schema changes, migrations, test status, and unresolved follow-ups.
+
+Load the `retain` skill and store rich source context in the `voxtream` bank:
+
+```bash
+~/.agents/skills/retain/scripts/hindsight.sh retain \
+  "<rich source material with context, uncertainty, and causal detail>" \
+  --context "<specific source or activity>" \
+  --doc-id "<stable-project-document-id>" \
+  --tag "project:voxtream" \
+  --bank voxtream
+```
+
+Prefer stable document IDs so updated knowledge replaces stale versions. Split distinct topics into separate records so recall remains precise. Preserve relevant details rather than reducing work to bare conclusions.
+
+### Memory Discipline
+
+- Recall first, inspect the repository, then decide.
+- Reflect when evidence is mixed or the decision changes project direction.
+- Retain facts and outcomes after verification, not intentions presented as completed work.
+- Record uncertainty, failed experiments, dirty-worktree status, and diagnostic-only evidence explicitly.
+- Do not treat Hindsight memories as authoritative when they conflict with current code, committed artifacts, or reproducible tests.
+
+## Orion Sibling Repository
+
+The Orion direct-ANE runtime lives at `/Users/dekal/tooling/Orion` and is fully accessible — compiled binary, compiler source, test suite, and the M5 Pro ANE hardware. Cross-repo work is expected; the PRD (`docs/orion-ane-research-integration-prd.md` §6.3) splits ownership between the two repos.
+
+### Key facts for cross-repo work
+
+- **Build:** `make -C /Users/dekal/tooling/Orion` (already compiled; `xcrun clang` + Foundation/IOSurface/Accelerate frameworks).
+- **Compiler-only tests** (no ANE budget consumed): `make -C /Users/dekal/tooling/Orion test-compiler` — 4 tests (graph_ir, passes, ane_passes, compiler_equiv).
+- **Full test suite:** `make -C /Users/dekal/tooling/Orion test` — includes ANE tests that consume the private compiler budget.
+- **Compile budget:** tracked via `orion_compile_count()` (`core/ane_runtime.m`). The empirical limit is ~119 compilations; the PRD safety threshold is 90/process. As of 2026-07-25, 8 of 10 bounded diagnostic attempts were consumed.
+- **Plan-verified compile path:** `compiler/binding_plan.h` defines `OrionBindingPlan` with `OrionBindingPlanWeight` entries that already carry `offset` and `path` fields — multi-chunk aggregate BLOBFILEs are natively representable. Use `orion_binding_plan_generate` → `orion_binding_plan_validate_finalized` → `orion_compile_mil` for the production path.
+- **Legacy compile path (diagnostic only):** the aggregate-layer probe (`tests/test_voxtream_aggregate_layer_ane.m`) bypasses plan validation via raw `wdict()` + `rewrite_blob_refs()`. This is the diagnostic format the G009 contract is meant to replace.
+- **VoXtream-specific tests:** `tests/test_voxtream_depth_ane.m`, `test_voxtream_depth_chain_ane.m`, `test_voxtream_multichunk_blob_ane.m`, `test_voxtream_aggregate_layer_ane.m`. Each consumes ANE compile budget.
+
+### G009 multi-chunk BLOBFILE contract (VoXtream-side)
+
+The production-path multi-chunk format is in `voxtream/backends/orion/blobs.py`:
+- Schema `voxtream.orion.depth-blobs/1.5` (1.4 back-compatible for single-tensor files).
+- `write_multi_chunk_blob()` / `read_multi_chunk_blob()` — pack N fp16 tensors into one physical BLOBFILE with contiguous payloads and per-chunk offsets.
+- `validate_aggregate_blob()` — re-reads, re-hashes, checks contiguity (no gaps/overlaps), payload hash, tensor hash, file-level hash.
+- `export_aggregate_depth_blobs()` — produces `layer{N}_aggregate.blob` + manifest section with per-chunk `source_key`, `offset`, `chunk_sha256`, `tensor_sha256`.
+- `voxtream/backends/orion/plan.py` `OrionBinding` carries `blob_source`/`blob_path`/`chunk_offset`/`chunk_payload_bytes`; `validate_plan` enforces no source-mixing, offset ≥128, non-overlapping.
+
+### Benchmark infrastructure changes (this session)
+
+- **Schema version:** `SCHEMA_VERSION = "2.1.0"` (2.0.0 remains readable). The `aggregate.fpl_ms` keys changed from `mean/min/max` to `warm_mean/warm_min/warm_max/cold_ms/cold_n` in 2.1.0.
+- **Orion evidence validator:** `validate_orion_chain_result()` in `utils/benchmark/evidence.py` + `orion_gates.py` — validates Orion diagnostic artifacts against committed gates. CLI: `python -m voxtream.benchmark validate-orion-evidence <path.json>`.
+- **Endurance harness:** `utils/benchmark/endurance.py` — `run_endurance()` loops `generate_stream` for a sustained duration, collecting frame distributions, thermal drift, deadline misses, rebuild candidates, and optional underrun telemetry. CLI: `python -m voxtream.benchmark endurance --duration 60 ...`.
+- **Quantization guardrail:** `SpeechGenerator._warn_unquantized_mlx()` warns when MLX runs without INT4 quantization.
+- **In-memory prompt cache:** `SpeechGenerator._prompt_cache` (enabled via `config.cache_prompt`) skips prompt re-encoding on warm requests.

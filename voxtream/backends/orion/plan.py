@@ -22,6 +22,13 @@ class OrionBinding:
     layout: str = "packed-NCHW-prefix"
     packed_prefix: bool = True
     packed_prefix_elements: int = 0
+    # G009: aggregate-BLOBFILE chunk binding. None for single-tensor files
+    # (the legacy path). When "aggregate", this binding's tensor lives at
+    # chunk_offset within the physical file at blob_path.
+    blob_source: str | None = None       # "aggregate", "single", or None
+    blob_path: str | None = None         # path to the physical BLOBFILE
+    chunk_offset: int | None = None      # absolute byte offset of this tensor's payload
+    chunk_payload_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +106,57 @@ def validate_plan(plan: OrionLayerPlan) -> None:
                 raise ValueError("ANE data must be packed at the IOSurface prefix")
     if plan.attention != "manual_qk_softmax_v":
         raise ValueError("ANE masked SDPA is forbidden; use manual causal attention")
+
+    # G009: validate aggregate-BLOBFILE chunk bindings if present.
+    all_bindings = list(plan.inputs) + list(plan.outputs)
+    blob_sources = {b.blob_source for b in all_bindings}
+    # If any binding uses a blob_source, all must (no mixing).
+    if blob_sources and len(blob_sources) > 1:
+        raise ValueError(
+            "plan mixes blob_source types; all bindings must use the same source"
+        )
+    if blob_sources:
+        source = blob_sources.pop()
+        if source == "aggregate":
+            # Every binding must have blob_path, chunk_offset, chunk_payload_bytes.
+            for b in all_bindings:
+                if not b.blob_path:
+                    raise ValueError(f"aggregate binding {b.name!r} lacks blob_path")
+                if b.chunk_offset is None or b.chunk_offset < 128:
+                    raise ValueError(
+                        f"aggregate binding {b.name!r} chunk_offset must be >= 128 "
+                        "(past the BLOBFILE header)"
+                    )
+                if b.chunk_payload_bytes is None or b.chunk_payload_bytes <= 0:
+                    raise ValueError(
+                        f"aggregate binding {b.name!r} chunk_payload_bytes must be positive"
+                    )
+            # Check non-overlapping offsets across all bindings sharing a blob_path.
+            _check_chunk_offsets_non_overlapping(all_bindings)
+        elif source == "single":
+            for b in all_bindings:
+                if not b.blob_path:
+                    raise ValueError(f"single-tensor binding {b.name!r} lacks blob_path")
+        elif source is not None:
+            raise ValueError(f"unknown blob_source: {source!r}")
+
+
+def _check_chunk_offsets_non_overlapping(bindings: list[OrionBinding]) -> None:
+    """Ensure aggregate chunk offsets within the same blob_path don't overlap."""
+    by_blob: dict[str, list[OrionBinding]] = {}
+    for b in bindings:
+        by_blob.setdefault(b.blob_path, []).append(b)
+    for blob_path, group in by_blob.items():
+        intervals = sorted(
+            ((b.chunk_offset, b.chunk_offset + b.chunk_payload_bytes, b.name) for b in group),
+            key=lambda x: x[0],
+        )
+        for i in range(1, len(intervals)):
+            if intervals[i][0] < intervals[i - 1][1]:
+                raise ValueError(
+                    f"aggregate chunk {intervals[i][2]!r} overlaps "
+                    f"{intervals[i - 1][2]!r} in {blob_path}"
+                )
 
 
 def save_plan(plan: OrionLayerPlan, path: Path | str) -> None:

@@ -307,3 +307,220 @@ def test_conversion_rejects_wrong_shape_and_nonfinite_values():
     bad[0, 0] = np.nan
     with pytest.raises(ValueError, match="finite"):
         convert_weight_array(bad, mapping)
+
+
+# ---------------------------------------------------------------------------
+# G009: Multi-chunk BLOBFILE contract tests
+# ---------------------------------------------------------------------------
+
+from voxtream.backends.orion.blobs import (  # noqa: E402
+    MultiChunkEntry,
+    MultiChunkManifest,
+    MultiChunkRecord,
+    export_aggregate_depth_blobs,
+    read_multi_chunk_blob,
+    validate_aggregate_blob,
+    write_multi_chunk_blob,
+)
+from voxtream.backends.orion.plan import (  # noqa: E402
+    OrionBinding,
+    OrionLayerPlan,
+    validate_plan,
+)
+
+
+def _make_chunks(n: int = 3) -> list[MultiChunkEntry]:
+    """Build N small deterministic fp16 tensors for multi-chunk tests."""
+    entries = []
+    for i in range(n):
+        shape = (4, 4 + i, 1, 1)
+        array = np.full(shape, (i + 1) * 0.125, dtype=np.float16)
+        entries.append(MultiChunkEntry(
+            name=f"tensor_{i}", mil_name=f"tensor_{i}",
+            target_shape=shape, array=array,
+        ))
+    return entries
+
+
+class TestMultiChunkBlob:
+    """Tests for the G009 multi-chunk BLOBFILE format."""
+
+    def test_multi_chunk_round_trip(self, tmp_path):
+        """Write 3 tensors, read back, assert equality and manifest correctness."""
+        entries = _make_chunks(3)
+        blob_path = tmp_path / "aggregate.blob"
+        manifest = write_multi_chunk_blob(blob_path, entries, layer=0)
+
+        assert manifest.layer == 0
+        assert len(manifest.chunks) == 3
+        # Chunks must be contiguous starting at BLOB_HEADER_SIZE.
+        expected_offset = BLOB_HEADER_SIZE
+        for chunk in manifest.chunks:
+            assert chunk.offset == expected_offset
+            expected_offset += chunk.payload_bytes
+        assert manifest.total_payload_bytes == expected_offset - BLOB_HEADER_SIZE
+
+        # Read back and verify tensor equality.
+        read_back = read_multi_chunk_blob(blob_path, manifest)
+        assert len(read_back) == 3
+        for entry in entries:
+            assert np.array_equal(read_back[entry.name], entry.array)
+
+    def test_multi_chunk_rejects_corrupted_payload(self, tmp_path):
+        """A flipped byte in a chunk's payload must raise a hash mismatch."""
+        entries = _make_chunks(3)
+        blob_path = tmp_path / "aggregate.blob"
+        manifest = write_multi_chunk_blob(blob_path, entries, layer=0)
+
+        # Corrupt one byte in chunk 1's payload.
+        data = bytearray(blob_path.read_bytes())
+        chunk1 = manifest.chunks[1]
+        data[chunk1.offset] ^= 0xFF
+        blob_path.write_bytes(data)
+
+        with pytest.raises(ValueError, match="payload hash mismatch"):
+            read_multi_chunk_blob(blob_path, manifest)
+
+    def test_multi_chunk_rejects_overlapping_offsets(self, tmp_path):
+        """Manifest with overlapping chunk offsets must fail validation."""
+        entries = _make_chunks(2)
+        blob_path = tmp_path / "aggregate.blob"
+        manifest = write_multi_chunk_blob(blob_path, entries, layer=0)
+
+        # Tamper: make chunk 1's offset overlap chunk 0.
+        bad_section = manifest.to_dict()
+        bad_section["chunks"][1]["offset"] = bad_section["chunks"][0]["offset"] + 4
+        with pytest.raises(ValueError, match="overlaps"):
+            validate_aggregate_blob(blob_path, bad_section)
+
+    def test_multi_chunk_rejects_gap_between_chunks(self, tmp_path):
+        """Non-contiguous chunk layout (gap) must fail validation."""
+        entries = _make_chunks(2)
+        blob_path = tmp_path / "aggregate.blob"
+        manifest = write_multi_chunk_blob(blob_path, entries, layer=0)
+
+        # Tamper: insert a gap by shifting chunk 1's offset forward.
+        bad_section = manifest.to_dict()
+        bad_section["chunks"][1]["offset"] += 16
+        with pytest.raises(ValueError, match="gap"):
+            validate_aggregate_blob(blob_path, bad_section)
+
+    def test_aggregate_manifest_binds_chunk_identity(self, tmp_path, monkeypatch):
+        """export_aggregate_depth_blobs must produce chunk records with
+        source_key, valid offset, and correct hashes for every weight."""
+        # Use the small mapping to avoid needing the full checkpoint.
+        mapping = blobs.DepthWeightMapping(
+            source_key="dep_former.layers.0.attn.q_proj.weight",
+            blob_path="weights/layer0/wq.bin",
+            source_shape=(4, 4),
+            target_shape=(4, 4, 1, 1),
+            operation="reshape-conv1x1",
+        )
+        monkeypatch.setattr(blobs, "depth_weight_mappings", lambda: (mapping,))
+        monkeypatch.setattr(blobs, "depth_constant_mappings", lambda: ())
+
+        weights = {"dep_former.layers.0.attn.q_proj.weight": np.ones((4, 4), dtype=np.float32)}
+        manifest_path, agg_manifest = export_aggregate_depth_blobs(weights, tmp_path, layer=0)
+
+        assert manifest_path.exists()
+        assert len(agg_manifest.chunks) == 1
+        chunk = agg_manifest.chunks[0]
+        assert chunk.source_key == "dep_former.layers.0.attn.q_proj.weight"
+        assert chunk.offset >= BLOB_HEADER_SIZE
+        assert chunk.payload_bytes > 0
+        # File-level hash matches.
+        assert agg_manifest.sha256 == blobs.sha256_file(tmp_path / "weights/layer0_aggregate.blob")
+
+
+class TestAggregatePlanValidation:
+    """Tests for aggregate-BLOBFILE binding in plan.py."""
+
+    def test_plan_rejects_mixed_single_and_aggregate_bindings(self):
+        """A plan mixing blob_source types must fail validation."""
+        logical = (1, 1024, 1, 16)
+        physical = (1, 1024, 1, 32)
+        from voxtream.backends.orion import DECODE_BUCKET
+
+        bad_plan = OrionLayerPlan(
+            layer=0,
+            channels=1024,
+            bucket=DECODE_BUCKET,
+            inputs=(
+                OrionBinding("hidden", logical, physical,
+                             packed_prefix_elements=DECODE_BUCKET,
+                             blob_source="aggregate",
+                             blob_path="weights/layer0.blob",
+                             chunk_offset=128,
+                             chunk_payload_bytes=1024),
+                OrionBinding("hidden_b", logical, physical,
+                             packed_prefix_elements=DECODE_BUCKET,
+                             blob_source="single",
+                             blob_path="weights/other.bin"),
+            ),
+            outputs=(
+                OrionBinding("hidden_out", logical, physical,
+                             packed_prefix_elements=DECODE_BUCKET),
+            ),
+        )
+        with pytest.raises(ValueError, match="mixes blob_source types"):
+            validate_plan(bad_plan)
+
+    def test_plan_aggregate_chunk_offsets_are_non_overlapping(self):
+        """A valid aggregate plan with non-overlapping offsets must pass."""
+        logical = (1, 1024, 1, 16)
+        physical = (1, 1024, 1, 32)
+        from voxtream.backends.orion import DECODE_BUCKET
+
+        good_plan = OrionLayerPlan(
+            layer=0,
+            channels=1024,
+            bucket=DECODE_BUCKET,
+            inputs=(
+                OrionBinding("hidden", logical, physical,
+                             packed_prefix_elements=DECODE_BUCKET,
+                             blob_source="aggregate",
+                             blob_path="weights/layer0.blob",
+                             chunk_offset=128,
+                             chunk_payload_bytes=2097152),
+            ),
+            outputs=(
+                OrionBinding("hidden_out", logical, physical,
+                             packed_prefix_elements=DECODE_BUCKET,
+                             blob_source="aggregate",
+                             blob_path="weights/layer0.blob",
+                             chunk_offset=128 + 2097152,
+                             chunk_payload_bytes=2097152),
+            ),
+        )
+        # Should not raise.
+        validate_plan(good_plan)
+
+    def test_plan_rejects_overlapping_aggregate_offsets(self):
+        """Two aggregate bindings with overlapping offsets must fail."""
+        logical = (1, 1024, 1, 16)
+        physical = (1, 1024, 1, 32)
+        from voxtream.backends.orion import DECODE_BUCKET
+
+        bad_plan = OrionLayerPlan(
+            layer=0,
+            channels=1024,
+            bucket=DECODE_BUCKET,
+            inputs=(
+                OrionBinding("hidden", logical, physical,
+                             packed_prefix_elements=DECODE_BUCKET,
+                             blob_source="aggregate",
+                             blob_path="weights/layer0.blob",
+                             chunk_offset=128,
+                             chunk_payload_bytes=2097152),
+            ),
+            outputs=(
+                OrionBinding("hidden_out", logical, physical,
+                             packed_prefix_elements=DECODE_BUCKET,
+                             blob_source="aggregate",
+                             blob_path="weights/layer0.blob",
+                             chunk_offset=1000,  # overlaps the input chunk
+                             chunk_payload_bytes=2097152),
+            ),
+        )
+        with pytest.raises(ValueError, match="overlaps"):
+            validate_plan(bad_plan)
