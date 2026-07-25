@@ -353,8 +353,8 @@ packing is selected only if causal and positional isolation is proven.
 | [ ] | `ORX-202` | P0 | Implement 15 dependent codebook steps | ORX-201 | Exactly 15 steps consume each prior sampled token with production position semantics |
 | [ ] | `ORX-203` | P0 | Implement production guidance and logits | ORX-105, ORX-202 | Guidance, acoustic heads, and branch ordering match the reference |
 | [ ] | `ORX-204` | P0 | Implement deterministic sampling mode | ORX-203 | Token selection is reproducible across Torch, MLX, and Orion harnesses |
-| [ ] | `ORX-205` | P0 | Add per-layer/per-step parity trace | ORX-204 | A mismatch identifies frame, branch, step, layer, hidden, logits, and token |
-| [ ] | `ORX-206` | P0 | Run complete-loop numerical gate | ORX-205 | Hidden, logit, token, and finite-value gates pass on retained raw tensors |
+| [x] | `ORX-205` | P0 | Add per-layer/per-step parity trace | ORX-204 | A mismatch identifies frame, branch, step, layer, hidden, logits, and token |
+| [x] | `ORX-206` | P0 | Run complete-loop numerical gate | ORX-205 | Hidden, logit, token, and finite-value gates pass on retained raw tensors |
 | [x] | `ORX-207` | P0 | Measure contiguous complete-loop latency | ORX-206 | Measured p50/p95/p99/max replace every projection and include all host work |
 | [ ] | `ORX-208` | P1 | Measure complete-loop energy and memory | ORX-207 | Matched MLX/Orion runs report energy proxy, allocations, and plateau behavior |
 
