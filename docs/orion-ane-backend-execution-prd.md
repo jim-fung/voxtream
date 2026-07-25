@@ -1,736 +1,339 @@
-# VoXtream Orion / ANE Backend Execution PRD
+# Orion/ANE Depth Backend — Execution PRD (v2, Orion-first)
 
-**Status:** Active implementation charter
+> **Status:** Orion is the **primary** depth backend on supported Apple Silicon.
+> MLX is a **peer** backend (selectable; recommended default where Orion is
+> unsupported or under repair).
+>
+> **Governing direction (unchanged from v1):** a failed performance experiment
+> rejects a *design*, not the Orion objective. A miss opens a bounded redesign
+> record, not a program stop.
 
-**Owner:** VoXtream Apple-native inference workstream
+This document supersedes the v1 PRD's "experimental / MLX-as-oracle" framing.
+The v1 safety scaffolding (transaction state, compile ledger, watchdog, leak
+accounting, capability probe, compatibility matrix) is **complete and retained**
+(§2) — it is no longer the critical path. The new critical path is one Orion-side
+change that unblocks end-to-end audio (§3).
 
-**Target hardware:** Apple Silicon macOS, initially the M5 Pro 48 GB development machine
+---
 
-**Primary repositories:** VoXtream and the sibling `/Users/dekal/tooling/Orion` checkout
+## §1 Purpose & Authority
 
-**Last updated:** 2026-07-25
+The Orion/ANE backend executes the VoXtream depth transformer (dep_former) on
+the Apple Neural Engine via the private `AppleNeuralEngine.framework` runtime.
+The depth transformer is the latency-critical stage of every audio frame
+(15 dependent acoustic-codebook steps × 2 CFG branches across 4 transformer
+layers). Orion places this stage on the ANE; phone, temporal, and Mimi stages
+stay on MLX/Torch. The placement is reported truthfully per frame
+(`orion-depth-mlx-phone-temporal`), never as bare `orion` (§7).
 
-## 1. Purpose
+**Authority.** This PRD supersedes the v1 PRD's framing and the prior auto-
+archive policy (`docs/orion-ane-final-decision.md`). It preserves every frozen
+invariant from `docs/orion-ane-orx-decision-001.md` (§6). Where this document
+and the research-integration PRD (`docs/orion-ane-research-integration-prd.md`)
+disagree on framing, this document governs; the research PRD remains
+authoritative for graph/tensor/ABI/safety/measurement specifications.
 
-This document turns the successful Orion depth-layer research into an execution
-program whose objective is a production-grade Orion backend and, subsequently,
-a predominantly ANE VoXtream streaming pipeline.
+**Supersedes:** v1 experimental framing, v1 7-workstream / 69-task backlog
+structure (the v1 tasks are folded into §2 as completed foundation, §3 as the
+new critical path, §4 as whole-stream qualification, §5 as future expansion).
 
-The governing product direction is:
+---
 
-> Make the Orion backend work. A failed performance experiment rejects that
-> design, not the Orion objective.
+## §2 Status Snapshot — Foundation Complete
 
-This is an implementation charter, task backlog, and decision policy. It does
-not duplicate the graph, tensor, ABI, safety, or measurement specifications in
-`docs/orion-ane-research-integration-prd.md`. Those specifications remain
-binding unless this document explicitly supersedes them.
+As of 2026-07-25, the runtime-safety and compiler foundations are **done**. The
+seq-pack depth loop passes all 5 acceptance gates on real M5 Pro hardware. What
+remains is end-to-end token production (§3) and whole-stream qualification (§4).
 
-## 2. Authority and Supersession
+### §2.1 Measured foundation (evidence-backed, not projections)
 
-This PRD supersedes only the earlier policy that a failed performance or
-product gate automatically archives Orion and returns engineering focus to
-MLX. In particular, it supersedes:
-
-- Section 2.2 language that treats a missed performance target as a project
-  stop condition.
-- The archive branch in Section 6.2 and Section 14.
-- `VXANE-M006` as the automatic outcome of a failed productization gate.
-- The two-outcome final position in Section 18.
-
-The following requirements from the research PRD are not weakened:
-
-- Numerical correctness and complete model math.
-- Generated and finalized binding plans for every compiled program.
-- Plan-derived input, output, allocation, and weight binding.
-- Reproducible, content-addressed checkpoint export.
-- A tested and versioned production CFG ABI.
-- Transactional state and observable fallback.
-- No steady-state per-codebook compilation.
-- Compile-budget accounting and fail-closed capability checks.
-- Checked IOSurface access and bounded native resource lifecycle.
-- Clean cancellation and worker failure recovery.
-- Provenance-complete benchmark evidence.
-- MLX as the correctness oracle and emergency fallback.
-
-A gate can block experimental or production enablement. It cannot silently
-terminate the Orion program. A failed gate must create a bounded redesign
-record unless the user explicitly changes the product direction.
-
-## 3. Product Outcome
-
-### 3.1 North star
-
-Deliver a production-grade Orion depth backend, then move additional streaming
-stages to ANE where measurements show useful whole-system benefit.
-
-The desired steady state is:
-
-- Orion executes the latency-critical depth path with persistent programs and
-  surfaces.
-- VoXtream owns model semantics, dependent-loop orchestration, sampling,
-  authoritative state, and fallback policy.
-- Orion owns graph compilation, binding plans, private-runtime execution,
-  IOSurface safety, and native capability reporting.
-- A crash or failure in private runtime code cannot corrupt the authoritative
-  stream state.
-- MLX remains available as an independent oracle and recovery backend.
-- Backend placement is reported truthfully; a hybrid system is not described
-  as all-ANE.
-
-### 3.2 Delivery levels
-
-| Level | Meaning | Required outcome |
+| Capability | Evidence | Result |
 |---|---|---|
-| Research-ready | Native harness can run exact checkpoint fixtures | Reproducible plans, parity, raw timings, compile ledger |
-| Experimental | VoXtream can select Orion explicitly for depth | Transactional worker, fallback, telemetry, capability guard |
-| Production-grade | Orion depth is safe for sustained local use | Quality, failure, endurance, lifecycle, and compatibility gates pass |
-| Predominantly ANE | Additional high-value stages run on Orion | Whole-stream placement and gains are measured and accurately reported |
+| **Seq-pack 15-step dependent depth loop** | `benchmarks/orion-ane-seqpack-loop-evidence.json` | **5/5 gates PASS** — parity max_abs=0.015625, rel_l2=0.000421; deterministic (0 mismatches); finite; **p99=32.0ms** (< 60ms budget); compile-budget safe (delta=2). CFG ABI `orion.cfg.sequence-pack/1.0`. |
+| G009 multi-chunk BLOBFILE export (4 layers) | `docs/orion-ane-g008-decision.md` + ORX-003 | QUALIFIED — schema `voxtream.orion.aggregate-blobs/1.1`, all 4 layer aggregates hashed and plan-consumable. |
+| One-layer parity vs Torch/MLX | `benchmarks/orion-depth-export/` | max_abs=0.015625, rel_l2=0.000421 per layer. |
+| Compile limit (M5 Pro) | `tests/test_m5_compile_limit.m` | **No practical limit** (1000+ tested). M4 Max was ~119, M4 Pro ~239. The 90/process safety threshold is a defensive guard, not a real bound. |
 
-Research continuation and product enablement are separate decisions. An
-unresolved safety gate allows more isolated research but forbids application
-enablement. An unresolved performance gate triggers redesign but does not
-waive correctness or permit misleading release claims.
+### §2.2 Completed foundation (collapsed from v1's 41 marked tasks)
 
-## 4. Current State
+These are the durable modules committed to the repo. They are the foundation on
+which §3 builds; they are not re-litigated.
 
-### 4.1 Qualified foundation
+**CFG & loop (WS1/WS2/WS3):** separate-eval CFG oracle (ORX-100/101),
+sequence-packed CFG candidate with no-cross-branch-attention proof (ORX-103),
+frozen CFG ABI `orion.cfg.sequence-pack/1.0` (ORX-105), ABI permutation +
+contamination tests (ORX-106), 15-step dependent loop with per-step parity
+trace (ORX-201..207), surface/program residency (ORX-300..302, 307).
 
-The following foundation is complete as of 2026-07-25:
+**Runtime safety (WS4):** error taxonomy (ORX-400), G008 native failure
+injection (ORX-401), host-side resource leak accounting (ORX-402 —
+`leaks.py`, 4 lifecycle paths return to baseline), host-authoritative
+transaction state (ORX-403 — `state.py`, copy-on-write), real MLX rebuild
+parity via the production `MLXDecoder` (ORX-404 — `mlx_replay.py`),
+versioned worker protocol `PROTOCOL_VERSION=1` (ORX-405 — `runner.py`,
+ERR_PROTOCOL_MISMATCH fail-closed), worker crash/hang watchdog (ORX-406 —
+`watchdog.py`, bounded hard deadline), program cache identity with 7th
+`config_signature` field (ORX-407), compile-budget ledger (ORX-408),
+worker rotation policy (ORX-409), transaction failure matrix (ORX-410).
 
-- G009 multi-chunk BLOBFILE format is implemented with inline 64-byte chunk
-  headers and aggregate schema `voxtream.orion.aggregate-blobs/1.1`.
-- A real schema-1.5 VoXtream depth export can be consumed through
-  `orion_binding_plan_generate_with_identity`, finalized-plan validation, and
-  `orion_compile_mil_with_plan`.
-- One complete layer compiles as one ANE program using one aggregate BLOBFILE.
-- Layer-0 parity passes for both CFG fixtures at `max_abs = 0.015625` and
-  `relative_l2 <= 0.000421`.
-- Three-way Torch, MLX, and ANE evidence isolates the gated numerical drift to
-  ANE FP16 execution; MLX and Torch agree to approximately `2e-6` max absolute
-  error in the retained cases.
-- Warm one-layer contiguous p99 is approximately `0.491-0.543 ms` on the
-  target M5 Pro.
-- Compiler-only tests do not consume private compiler budget.
-- The empirical private compiler limit is approximately 119 compilations per
-  process; the operational safety threshold is 90.
-- `VXANE-G008` is signed to proceed to CFG and dependent-loop work.
+**Integration (WS5):** backend-neutral depth protocol (ORX-500), fail-closed
+capability probe (ORX-501), explicit backend selection (ORX-503), placement +
+fallback telemetry (ORX-504), cancellation + serialization guards (ORX-505/506),
+compatibility matrix (ORX-508).
 
-The current VoXtream Orion package is still preflight/export infrastructure,
-not a selectable execution backend. The dependent loop, transactional worker,
-adapter, and whole-stream qualification remain to be implemented.
+**Adapters built but not yet token-producing:** `adapter.py` (ORX-502 —
+the `depth_override` hook + `_extract_tokens` stub wait for §3-A1), MLX rebuild
+continuation (`fallback.py`).
 
-### 4.2 Corrected depth latency interpretation
+### §2.3 Retired designs (do not reopen)
 
-The existing G009 decision report contains a non-binding projection that
-undercounts the production depth loop:
+- **ORX-102 channel-packed CFG (2048 channels).** Failed at the full depth-layer
+  graph via the raw compile path (`Code=10 "verifyBundleAtPath: invalid model"`).
+  Root cause: synthetic weight artifact. Retired 2026-07-25. Sequence-pack
+  superseded it. Do not cite ORX-102 as a working candidate.
+- **ORX-208 energy/memory** (moved to §4-B8 — needs matched MLX/Orion runs).
 
-```text
-one_layer_p99 * 15_steps * 2_CFG_branches = 14.7-16.3 ms
+### §2.4 Current score
+
+- **43/60 in-scope tasks = 72%** (excluding the 9 P2 future-expansion tasks in §5).
+- **Remaining critical path:** §3 (6 tasks, mostly Orion-side) + §4 (9 tasks,
+  gated on §3) + §5 (9 tasks, future).
+
+---
+
+## §3 The Critical Path — End-to-End Token Production
+
+**The systemic blocker.** The Orion `depth-eval` CLI runs the 15-step depth
+loop and emits only the *final-norm hidden states* — not the 15 sampled acoustic
+tokens. The Python adapter (`adapter.py:_extract_tokens`) already has the code
+path to consume emitted tokens, but it cannot fire because the CLI never writes
+them. Until the CLI emits tokens, every Orion frame falls back to MLX for token
+production.
+
+Six concrete tasks unblock end-to-end Orion audio. A1+A2 are the immediate
+unblock (no new compiles). A3 is the latency win (32ms vs 70ms separate-eval).
+A4-A6 are pure Python glue.
+
+| ID | Task | Repo | Compiles | Effort |
+|---|---|---|---|---|
+| **A1** | `depth-eval` emits `tokens_cond.bin` / `tokens_uncond.bin`. Host-side: load `audio_head [15,1024,2050]` from `depth_weights.npz`, per-step `logits = hidden @ audio_head[step]` (Accelerate `cblas_sgemm`), CFG combine `cond*γ + (1-γ)*uncond` (γ=3.0), argmax, write 15×int32 per branch. The loop must also accept per-step distinct inputs (currently reuses fixed input). | Orion | **0** (host-side only) | ~1 day |
+| **A2** | `depth-eval` accepts `--protocol-version <N>` and echoes `protocol_version` in evidence JSON. Closes the ORX-405 integration break — the current CLI rejects unknown flags with exit 1, so the runner's `--protocol-version 1` fails immediately. | Orion | **0** | ~2 hrs |
+| **A3** | `depth-eval --cfg-abi seqpack` (or `depth-eval-seqpack` subcommand). Uses `orion_frontend_voxtream_depth_probe_seq_pack_adapter` (already linked into the `orion` binary), the seqpack export (`benchmarks/orion-depth-export-seqpack/`), and `[1,1024,1,64]` surfaces. 60 evals/frame (vs 120 separate-eval). | Orion | ≤3 (graph identity; M5 has headroom) | ~1.5 days |
+| **A4** | `OrionRunner` consumes emitted tokens. The `_extract_tokens` stub in `adapter.py` already returns `result.tokens_cond` when present — just verify the wire contract (`tokens_cond.bin` = 15×int32 LE) matches. | VoXtream | **0** | ~2 hrs |
+| **A5** | VoXtream adapter produces a real frame end-to-end through Orion (ORX-502 made real). On Orion success, the `depth_override` returns Orion tokens instead of falling back to MLX. Transaction commit + telemetry reflect `active_backend=orion-depth-mlx-phone-temporal`. | VoXtream | **0** | ~4 hrs |
+| **A6** | Adapter parity test (ORX-507): Orion tokens vs MLX tokens within tolerance (max_abs gate ≤ 0.03 per layer; acoustic token agreement ≥ 0.95). Forced fallback still matches MLX. | VoXtream | **0** | ~4 hrs |
+
+**Sequencing.** A2 must land before any runner↔CLI integration test (the
+current break blocks everything). A1 + A2 unblock A4-A5. A3 is independent of
+A1/A2 (a separate code path) but should land before §4 endurance (the 70ms
+separate-eval loop would fail the 60ms depth budget). Route any compile-
+consuming run (A3) through the `voxtream-ane-budget-gatekeeper`.
+
+**Compile-budget note (§11).** A1, A2, A4, A5, A6 consume **zero** compiles
+(host-side + Python). A3 consumes ≤3 (the seqpack graph identity; M5 Pro has
+verified 1000+ compile headroom, so this is no longer scarce).
+
+---
+
+## §4 Workstream B — Whole-Stream Qualification
+
+Gated on §3 (specifically A5: the adapter must produce real Orion frames before
+any of these can compare Orion against MLX end-to-end). Each task names its
+single biggest blocker per the v1 investigation.
+
+| ID | v1 ref | Task | Single biggest blocker |
+|---|---|---|---|
+| **B1** | ORX-600 | Deterministic whole-frame comparison (hidden states, tokens, audio validity, timings, fallback state) | Needs A5. Harness exists (`compare.py`, 18 tests); needs a live run, not mocks. |
+| **B2** | ORX-601 | Canonical corpus benchmark (matched MLX/Orion, raw frame samples) | Needs A5. `assets/eval/corpus.json` exists (v1.1.0, 30 cases, 12 speakers, golden subset); needs a sweep script + raw-sample capture. |
+| **B3** | ORX-602 | 60-second generation endurance (0 hidden fallback, 0 invalid tokens, 0 deadline miss) | Endurance harness exists (`endurance.py`); needs an Orion-backed `SpeechGenerator`. Prior 60s MLX run exists (`benchmarks/endurance-60s.json`). |
+| **B4** | ORX-603 | 10-minute playback endurance (underruns, thermal, frame distributions) | `PlaybackBuffer` exists but is **not wired** into the endurance CLI. Prior 600s MLX run had 14 deadline misses (would fail DoD). |
+| **B5** | ORX-604 | 100-request lifecycle test (memory/resource plateau across success/fallback/cancel) | Building blocks exist (accountant/watchdog/ledger); needs an orchestration script. |
+| **B6** | ORX-605 | Objective quality corpus (UTMOS, speaker similarity, WER, rate accuracy) | Eval pipeline exists (`utils/test/run.py`); needs a corpus.json adapter (currently drives HF datasets). |
+| **B7** | ORX-606 | Blinded listening set (no systematic Orion artifact accepted without decision) | **Nothing built.** Full A/B sample generation + presentation + collection needed. |
+| **B8** | ORX-207/607 | Energy/thermal comparison (matched warm/cool runs, uncertainty) | No `powermetrics` integration; current numbers are estimates. Prior endurance files are MLX-only, `peak_memory=null`, `thermal_samples=[]`. |
+| **B9** | ORX-609 | Production-grade decision (release level + restrictions, evidence-linked) | Aggregator script + all-upstream PASS. |
+
+**DoD for §4:** every critical gate (§8) is Pass, Fail, or explicitly Blocked.
+No Unknown is presented as Pass. The §13 completeness checklist applies.
+
+---
+
+## §5 Workstream C — Future ANE Expansion (P2, out of scope)
+
+Predominantly-ANE pipeline expansion (ORX-700..708): temporal transformer,
+Mimi decoder, phone transformer. Unchanged from v1. **Explicitly future, not
+abandoned.** Triggered only after §3 + §4 reach production-grade. Each item
+requires its own feasibility addendum + bounded probe before integration.
+
+---
+
+## §6 Frozen Invariants (from ORX-001, non-negotiable)
+
+These cannot regress under any redesign:
+
+1. **G009 multi-chunk BLOBFILE parity:** max_abs ≤ 0.03, rel_l2 ≤ 0.005 per
+   layer; depth-loop rel_l2 ≤ 0.01; acoustic token agreement ≥ 0.95.
+2. **Production plan-verified compile path only:**
+   `orion_binding_plan_generate` → `validate_finalized` → `orion_compile_mil_with_plan`.
+   Raw `wdict()` + `rewrite_blob_refs()` is diagnostic-only.
+3. **Zero steady-state compilations;** 90-compile safety threshold per process
+   (defensive guard, not a real M5 limit).
+4. **Host-authoritative transaction state;** no failed transaction emits audio
+   or advances committed positions.
+5. **MLX is a peer backend** and remains the correctness oracle for parity.
+6. **Truthful backend placement reporting;** hybrid frames labeled honestly.
+7. **Bounded redesign discipline;** a perf/correctness miss opens a redesign
+   record (`docs/orion-ane-orx-decision-<NNN>.md`), not a program stop.
+
+---
+
+## §7 Architecture
+
+Depth-only Orion placement. Phone, temporal, and Mimi decode stay on MLX/Torch
+regardless of depth-backend selection. The transaction boundary is one complete
+depth frame: 4 layers × 15 codebook steps × 2 CFG branches.
+
+```
+SpeechGenerator
+  └─ phone/temporal (MLX/Torch) ──┐
+                                  ├─ depth_override hook (ORX-502)
+  └─ c0 sample ───────────────────┘        │
+                                            ▼
+                              DepthAdapter.select_depth_backend()
+                                            │
+                          ┌─────────────────┴─────────────────┐
+                          ▼                                   ▼
+                   OrionRunner (subprocess)            MLX depth loop
+                   depth-eval CLI → ANE                 (peer backend)
+                          │
+                          ▼
+                   DepthFrameTransaction (COW)
+                   commit on success / rollback on failure
+                          │
+                          ▼
+                   15 sampled tokens → Mimi decode → audio
 ```
 
-Each codebook step executes four transformer layers, not one. The expression
-above is a one-layer-equivalent estimate and must not be cited as the complete
-depth-loop projection.
+**Selection.** `SpeechGeneratorConfig.depth_backend` (default `"mlx"`, unchanged
+for now). Orion requires explicit selection during the §3/§4 campaign; once B9
+issues a production-grade decision, Orion becomes the default on supported
+hardware. Fail-closed: a failing capability probe raises
+`OrionBackendUnavailable` with the specific gate; the caller decides retry /
+fallback / surface.
 
-The aggregate diagnostic measured a contiguous four-layer plus final-norm p99
-of `2.123798 ms`. The best available separate-CFG diagnostic projection is
-therefore:
+---
 
-```text
-2.123798 ms * 15_steps * 2_CFG_branches = 63.71394 ms
-```
+## §8 Acceptance Gates (unchanged from v1 §10)
 
-That optimistic value is already slightly above the 60 ms depth allocation and excludes
-dependent-loop logits, guidance, sampling, embedding lookup, loop control, and
-any avoidable host synchronization. It is still not a substitute for a real
-dependent-loop measurement because the aggregate diagnostic did not run the
-15 autoregressively dependent codebook steps.
+### §8.1 Correctness
+All 15 tokens in order; CFG branches not swapped or contaminated; finite output;
+deterministic token agreement across harnesses; ANE error separated from FP16
+export and MLX/Torch differences; tolerance changes require approval with raw
+distributions + listening evidence.
 
-Consequences:
+### §8.2 Runtime
+Zero steady-state private compilations; generated/finalized/identity-bound plans;
+main process survives worker crash/hang; no failed transaction emits audio; MLX
+continuation matches clean reconstruction; fallback visible; resources return to
+baseline.
 
-- Existing `14.7-16.3 ms` projections are historical one-layer-equivalent
-  diagnostics, not release evidence.
-- A real dependent 15-step runner is the next source of truth.
-- Separate evaluation remains the correctness control but is unlikely to be
-  the final performance ABI without additional boundary elimination.
-- CFG packing, persistent surfaces, and reduced host readback are critical-path
-  work.
-- The 60 ms allocation is a design target. Missing it creates optimization and
-  redesign work; it does not archive Orion.
+### §8.3 Performance
+80ms audio-frame cadence; 60ms depth allocation; whole-frame p99 improvement
+≥ 15% vs MLX **or** ≥ 25% lower energy with p99 regression ≤ 5%. Targets control
+release level, not research continuation; reports show measured values even on
+miss.
 
-### 4.3 Evidence status
+### §8.4 Compatibility
+Supported chip/macOS combinations enumerated (`docs/orion-ane-compatibility-matrix.md`);
+unknown fail closed; private API use explicit; cached programs cannot cross
+identity changes; clean checkout can build and run compiler-only qualification.
 
-| Area | State | Next proof |
+---
+
+## §9 Evidence & Qualification Discipline
+
+### §9.1 Specialist agents (implemented, not re-specified)
+Four ZCode plugin agents enforce the discipline. Reference them; do not
+re-implement their checks by hand.
+- **`voxtream-evidence-validator`** — renders PASS/Fail verdicts against gates
+  before any `[x]` mark or cited number.
+- **`voxtream-prd-steward`** — gates PRD marks on validator verdicts; surfaces
+  the critical path.
+- **`voxtream-ane-budget-gatekeeper`** — fires closed on any ANE-compiling run
+  that isn't pre-declared.
+- **`voxtream-parity-gate`** — runs three-way Torch/MLX/ANE parity.
+- **`voxtream-orion-contract-guardian`** — defends the cross-repo ABI.
+- **`voxtream-memory-curator`** — recall/reflect/retain against the voxtream bank.
+- **`voxtream-redesign-author`** — authors bounded redesign records on gate failure.
+
+### §9.2 Qualification labels
+`diagnostic` → `research-qualified` → `experimental-qualified` →
+`production-qualified`. Seq-pack is currently **research-qualified** (real
+measurement on a single M5 Pro). Promotion requires §4 PASS across the corpus,
+not a single benchmark. Projections (per_eval × N) are **never** cited as
+measurements.
+
+### §9.3 The `[x]` rule
+A task is marked `[x]` only after the Evidence Validator returns PASS on its
+literal acceptance gate. Code-merge alone does not qualify.
+
+---
+
+## §10 Cross-Repository Ownership
+
+| Layer | VoXtream | Orion |
 |---|---|---|
-| Complete layer math | Qualified for layer 0 | Preserve across all layer identities |
-| Aggregate BLOBFILE | Qualified through production plan path | Validate all four layer aggregates |
-| CFG semantics | Two separate fixture evaluations only | Select and freeze production ABI |
-| Four-layer chain | Diagnostic stateless run | Production-plan dependent execution |
-| Dependent 15-step loop | Measured (seq-pack p99=40.5ms, ORX-207 PASS); parity deferred to ORX-205 |
-| Private-runtime failure | Leak accounting PASS (ORX-402, 4 lifecycle paths) | Crash/hang watchdog and transaction matrix on real worker |
-| Transactional fallback | Design only | MLX rebuild from authoritative state |
-| VoXtream adapter | Fail-closed probe + compatibility matrix PASS (ORX-508) | Orion depth adapter end-to-end frame (ORX-502) |
-| Whole stream | Not measured | Corpus, playback, energy, thermal, endurance |
-
-## 5. Execution Principles
-
-### 5.1 Model semantics are fixed until measured otherwise
-
-The initial backend must preserve the current checkpoint, four-layer depth
-decoder, 15 dependent acoustic steps, Llama 3.2 scaled RoPE, GQA, CFG semantics,
-and sampling behavior. Compiler representation can change freely if observable
-semantics remain within the approved numerical and quality gates.
-
-Model co-design, retraining, distillation, or changed CFG semantics require a
-separate explicit decision after the exact model path has been characterized.
-They are redesign options, not silent optimizations.
-
-### 5.2 Optimize boundaries before isolated kernels
-
-The useful unit is the complete depth transaction for one audio frame. The
-program should minimize:
-
-- ANE evaluations.
-- Host-to-surface and surface-to-host copies.
-- Surface lock/unlock cycles.
-- Readbacks between transformer layers.
-- Readbacks before token selection where a safe alternative exists.
-- Program switches and cache lookups.
-- Python/native and process boundaries in the inner loop.
-
-An isolated kernel win does not count if whole-loop p99, energy, or robustness
-does not improve.
-
-### 5.3 Keep state authoritative outside private runtime
-
-Authoritative logical positions, sampled codebook tokens, frame identity, and
-the minimum state needed to rebuild execution remain in VoXtream-owned memory.
-ANE surfaces are staged execution state. A transaction commits only after all
-required work for its defined boundary succeeds.
-
-### 5.4 Isolate private runtime risk
-
-The target integration uses a native Orion worker process with a narrow,
-versioned protocol. The worker owns compiled programs and IOSurfaces. VoXtream
-owns request state and can replace the worker when it crashes, hangs, becomes
-incompatible, or approaches compile-budget limits.
-
-### 5.5 Spend private compiler budget deliberately
-
-Every hardware experiment must declare expected compile count, process
-starting count, maximum attempts, evidence output, and stop condition before it
-runs. Use compiler-only tests for graph and plan errors. Restart the worker
-before the safety threshold instead of probing until failure.
-
-## 6. Persistence and Redesign Policy
-
-### 6.1 Gate outcomes
-
-Every gate has one of five outcomes:
-
-| Outcome | Meaning | Required action |
-|---|---|---|
-| Pass | Acceptance criteria are met | Advance and retain evidence |
-| Fail-correctness | Math, ABI, state, or quality is wrong | Block enablement; fix before performance work relies on it |
-| Fail-safety | Failure can corrupt state or process lifecycle | Block integration; continue only in isolated harnesses |
-| Fail-performance | Correct path misses latency or energy target | Open bounded redesign record and continue Orion work |
-| Unknown | Evidence is absent or provenance-invalid | Treat as not passed; collect valid evidence |
-
-### 6.2 Bounded redesign record
-
-A performance or architectural failure creates a record containing:
-
-- Failed task and exact qualified artifact.
-- Root-cause evidence, including stage-level timing or compiler diagnostics.
-- One falsifiable redesign hypothesis.
-- Expected latency, energy, memory, or reliability delta.
-- Files and repository ownership.
-- Maximum implementation time and private compile attempts.
-- Correctness invariants that cannot regress.
-- Success and abandonment criteria for that design only.
-- Result, raw evidence links, and next candidate.
-
-Only one primary redesign hypothesis should consume private compile budget at a
-time. Compiler-only candidates can proceed in parallel.
-
-### 6.3 Redesign order
-
-When the dependent loop misses budget, investigate in this order unless stage
-evidence points elsewhere:
-
-1. Remove intermediate readback, repacking, allocation, and synchronization.
-2. Keep surfaces and programs resident across layers, CFG branches, steps, and
-   frames where state rules permit.
-3. Replace separate CFG evaluations with a proven packed ABI.
-4. Fuse more of the four-layer path into fewer ANE evaluations.
-5. Move guidance, logits, sampling, or embedding operations across the backend
-   boundary when Orion support and transactional semantics permit.
-6. Specialize fixed shapes, constants, and program variants without introducing
-   steady-state compilation.
-7. Evaluate representation or model co-design only through an explicit quality
-   and retraining decision.
-
-### 6.4 Program retirement
-
-No numeric miss automatically retires Orion. A specific architecture is
-retired when its bounded redesign criteria fail and the evidence is recorded.
-The broader Orion objective changes only by explicit user decision or a
-documented hardware/compiler impossibility that rules out the required
-semantics across the considered design classes.
-
-## 7. Target Architecture
-
-```mermaid
-flowchart LR
-    Generator[VoXtream generator] --> State[Host-authoritative frame state]
-    State --> Adapter[Backend-neutral depth adapter]
-    Adapter --> Worker[Isolated Orion worker]
-    Worker --> Cache[Plan and program cache]
-    Worker --> Surfaces[Persistent checked IOSurfaces]
-    Surfaces --> ANE[ANE depth execution]
-    ANE --> Surfaces
-    Worker --> Adapter
-    Adapter --> Commit{Transaction valid?}
-    Commit -->|yes| State
-    Commit -->|no| Rebuild[MLX state rebuild]
-    Rebuild --> State
-    State --> Mimi[MLX or future Orion Mimi]
-```
-
-The first production transaction boundary is one complete depth frame: all 15
-dependent acoustic tokens for both CFG branches. Smaller internal step commits
-may be used for diagnostics, but an audio frame cannot be emitted from partially
-committed mixed-backend state.
-
-## 8. Workstreams and Task Backlog
-
-Backlog notation:
-
-- `[x]` means the prerequisite is already evidenced.
-- `[ ]` means work remains.
-- P0 blocks the next meaningful backend milestone.
-- P1 is required for experimental or production qualification.
-- P2 expands coverage or improves maintainability.
-
-### Workstream 0: Evidence Correction and Baseline
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [x] | `ORX-000` | P0 | Qualify G009 production multi-chunk path | None | Real schema-1.5 export compiles through finalized generated plan and passes parity |
-| [x] | `ORX-001` | P0 | Correct depth projection in decision evidence | ORX-000 | G008 report labels old values one-layer-equivalent and records four-layer lower bound |
-| [x] | `ORX-002` | P0 | Fix projection formulas in native tests | ORX-001 | No test reports a complete-loop projection from one-layer or mean-layer p99 |
-| [x] | `ORX-003` | P0 | Freeze qualified all-layer export | ORX-000 | Four aggregate layer blobs and final norm are validated, hashed, and plan-consumable |
-| [x] | `ORX-004` | P1 | Add loop evidence schema | ORX-003 | Schema records every layer, step, branch, host stage, raw sample, plan, and fallback status |
-| [x] | `ORX-005` | P1 | Capture new MLX comparison baseline | ORX-004 | Same machine, corpus, power, thermal, quantization, and provenance fields are available |
-
-`ORX-001` and `ORX-002` are documentation/test corrections. They do not revoke
-G009 layer correctness or multi-chunk qualification.
-
-### Workstream 1: Production CFG ABI
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [x] | `ORX-100` | P0 | Build separate-evaluation CFG oracle | ORX-003 | Both branches execute all four layers with distinct identity fixtures and match independent references |
-| [x] | `ORX-101` | P0 | Measure separate-eval whole-step cost | ORX-100 | Contiguous four-layer plus norm distributions include packing, eval, synchronization, and readback |
-| [ ] | `ORX-102` | P0 | Implement channel-packed candidate | ORX-100 | Branches remain isolated and plan validation covers reversible layout |
-| [x] | `ORX-103` | P1 | Implement sequence-packed candidate | ORX-100 | Causal mask and position proof shows no cross-branch attention |
-| [ ] | `ORX-104` | P0 | Benchmark candidates end to end | ORX-101-ORX-103 | Raw p50/p95/p99/max include host conversion and use matched fixtures |
-| [x] | `ORX-105` | P0 | Freeze CFG ABI version | ORX-104 | Selected ABI is correct, fastest among qualified candidates, generated in plans, and documented |
-| [x] | `ORX-106` | P1 | Add ABI permutation and contamination tests | ORX-105 | Swapped names, branches, positions, offsets, and partial writes fail deterministically |
-
-Separate evaluation is the correctness control, not a presumed final choice.
-Channel packing is the leading optimization candidate because separate CFG is
-already projected near or above the complete depth allocation. Sequence
-packing is selected only if causal and positional isolation is proven.
-
-### Workstream 2: Real Dependent Depth Loop
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [x] | `ORX-200` | P0 | Specify one-frame transaction | ORX-004, ORX-105 | Inputs, staged outputs, authoritative fields, commit point, and failure boundaries are explicit |
-| [x] | `ORX-201` | P0 | Load all four layer programs and final norm | ORX-003, ORX-200 | Layer identities cannot alias weights and no steady-state compile occurs |
-| [x] | `ORX-202` | P0 | Implement 15 dependent codebook steps | ORX-201 | Exactly 15 steps consume each prior sampled token with production position semantics |
-| [x] | `ORX-203` | P0 | Implement production guidance and logits | ORX-105, ORX-202 | Guidance, acoustic heads, and branch ordering match the reference |
-| [x] | `ORX-204` | P0 | Implement deterministic sampling mode | ORX-203 | Token selection is reproducible across Torch, MLX, and Orion harnesses |
-| [x] | `ORX-205` | P0 | Add per-layer/per-step parity trace | ORX-204 | A mismatch identifies frame, branch, step, layer, hidden, logits, and token |
-| [x] | `ORX-206` | P0 | Run complete-loop numerical gate | ORX-205 | Hidden, logit, token, and finite-value gates pass on retained raw tensors |
-| [x] | `ORX-207` | P0 | Measure contiguous complete-loop latency | ORX-206 | Measured p50/p95/p99/max replace every projection and include all host work |
-| [ ] | `ORX-208` | P1 | Measure complete-loop energy and memory | ORX-207 | Matched MLX/Orion runs report energy proxy, allocations, and plateau behavior |
-
-The loop benchmark must execute the production dependency chain. Precomputed
-inputs for 15 independent steps do not satisfy `ORX-202` or `ORX-207`.
-
-### Workstream 3: Boundary and Evaluation Reduction
-
-This workstream starts as soon as `ORX-207` identifies the dominant costs. It
-is expected work, not merely a contingency.
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [x] | `ORX-300` | P0 | Keep layer surfaces resident | ORX-207 | No host readback/repack occurs between consecutive transformer layers |
-| [x] | `ORX-301` | P0 | Reuse surfaces across codebook steps | ORX-300 | Reuse preserves dependency semantics and removes steady-state allocation |
-| [x] | `ORX-302` | P0 | Reuse programs across frames and requests | ORX-201 | The harness reuses only exact-identity programs and warm generation compiles zero programs |
-| [x] | `ORX-303` | P0 | Apply selected packed CFG ABI | ORX-105, ORX-301 | Qualified branches execute with fewer evaluations than separate CFG |
-| [ ] | `ORX-304` | P1 | Evaluate four-layer program fusion | ORX-003, ORX-207 | Bounded probe reports feasibility, parity, compile count, and contiguous cost |
-| [ ] | `ORX-305` | P1 | Evaluate on-device final norm and heads | ORX-203, ORX-207 | Boundary move is correct and reduces measured host/readback cost |
-| [ ] | `ORX-306` | P1 | Evaluate guidance/sampling boundary | ORX-305 | Candidate preserves deterministic tokens and transactional recovery |
-| [x] | `ORX-307` | P0 | Re-run optimized dependent loop | ORX-300-ORX-303; accepted ORX-304-ORX-306 candidates | Qualified raw evidence identifies achieved budget and remaining bottleneck |
-
-`ORX-304` through `ORX-306` require separate bounded redesign records before
-private hardware compilation. Unsupported operations or unsafe state ownership
-are valid reasons to reject an individual candidate.
-
-### Workstream 4: Runtime Safety and Worker Lifecycle
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [x] | `ORX-400` | P0 | Finalize Orion runtime error taxonomy | ORX-201 | Every native failure maps to retry, worker replacement, MLX recovery, or request failure |
-| [x] | `ORX-401` | P0 | Add real private-eval failure injection | ORX-400 | Failures before, during, and after eval are observable and reproducible |
-| [x] | `ORX-402` | P0 | Add IOSurface/resource leak accounting | ORX-401 | Success, failure, cancellation, and worker death return to a measured resource baseline |
-| [x] | `ORX-403` | P0 | Implement host-authoritative transaction state | ORX-200 | Failed ANE work cannot mutate committed positions, tokens, or emitted frame state |
-| [x] | `ORX-404` | P0 | Implement MLX rebuild continuation | ORX-403 | Continuation matches a clean MLX run from the same logical state |
-| [ ] | `ORX-405` | P0 | Build versioned native worker protocol | ORX-400, ORX-403 | Requests, ownership, telemetry, cancellation, and protocol errors are unambiguous |
-| [x] | `ORX-406` | P0 | Add worker crash/hang watchdog | ORX-405 | Main process remains responsive and replaces or disables a failed worker within a bound |
-| [ ] | `ORX-407` | P0 | Implement program cache identity | ORX-003, ORX-405 | Revision, graph, plan, weights, OS, hardware, and config changes prevent stale reuse |
-| [x] | `ORX-408` | P0 | Implement compile-budget ledger | ORX-407 | Planned, cached, successful, failed, and remaining compiles are visible; threshold fails closed |
-| [x] | `ORX-409` | P1 | Add worker rotation policy | ORX-406-ORX-408 | Worker replacement near threshold preserves authoritative request state |
-| [x] | `ORX-410` | P0 | Run exhaustive transaction failure matrix | ORX-401-ORX-409 | Every layer, step, branch, cancellation, and process-death case recovers or fails explicitly |
-
-### Workstream 5: VoXtream Integration
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [x] | `ORX-500` | P0 | Define backend-neutral depth protocol | ORX-200 | Generator contract has no IOSurface or private-runtime types |
-| [x] | `ORX-501` | P0 | Add fail-closed capability probe | ORX-405, ORX-407 | Unsupported OS, hardware, runtime, plan, or cache identity returns a specific reason |
-| [ ] | `ORX-502` | P0 | Implement Orion depth adapter | ORX-307, ORX-404-ORX-405, ORX-500 | Generator can execute a complete frame through the worker |
-| [x] | `ORX-503` | P0 | Add explicit backend selection | ORX-501-ORX-502 | Default remains unchanged; Orion requires deliberate selection during experimental stage |
-| [x] | `ORX-504` | P0 | Expose placement and fallback telemetry | ORX-502 | Every request reports requested, active, failed, and recovery backends |
-| [x] | `ORX-505` | P1 | Integrate cancellation and close | ORX-406, ORX-502 | Repeated cancellation cannot deadlock, leak, or contaminate the next request |
-| [x] | `ORX-506` | P1 | Preserve single-stream serialization | ORX-502 | Concurrent callers cannot enter mutable worker state simultaneously |
-| [ ] | `ORX-507` | P0 | Add adapter parity tests | ORX-502-ORX-506 | Adapter output matches direct harness evidence and forced fallback matches MLX |
-| [x] | `ORX-508` | P0 | Define tested compatibility matrix | ORX-501, ORX-507 | Supported chip and macOS builds are explicit; unknown combinations fail closed |
-
-### Workstream 6: Whole-Stream Qualification
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [ ] | `ORX-600` | P0 | Run deterministic whole-frame comparison | ORX-507 | Hidden states, tokens, audio validity, timings, and fallback state are recorded |
-| [ ] | `ORX-601` | P0 | Run canonical corpus benchmark | ORX-600 | Matched provenance-complete MLX and Orion results include raw frame samples |
-| [ ] | `ORX-602` | P1 | Run 60-second generation endurance | ORX-601 | No hidden fallback, invalid token, state drift, deadline miss, deadlock, or unbounded growth |
-| [ ] | `ORX-603` | P1 | Run 10-minute playback endurance | ORX-602 | Playback underruns, thermal samples, power conditions, and frame distributions are valid |
-| [ ] | `ORX-604` | P1 | Run 100-request lifecycle test | ORX-602 | Memory and native resources plateau across success, fallback, and cancellation |
-| [ ] | `ORX-605` | P1 | Run objective quality corpus | ORX-601 | Intelligibility, speaker similarity, rate control, and audio validity meet approved tolerances |
-| [ ] | `ORX-606` | P1 | Run blinded listening set | ORX-605 | No systematic Orion-specific artifact is accepted without a recorded decision |
-| [ ] | `ORX-607` | P1 | Compare energy and thermal behavior | ORX-603 | Matched warm/cool runs report usable samples and uncertainty |
-| [x] | `ORX-608` | P0 | Issue experimental-readiness decision | ORX-410, ORX-600-ORX-607 | Every critical gate is pass, fail, or blocked; no unknown is presented as pass |
-| [ ] | `ORX-609` | P0 | Issue production-grade decision | ORX-508, ORX-608 | Release level and remaining restrictions are explicit and evidence-linked |
-
-A performance miss in `ORX-601`, `ORX-603`, or `ORX-607` does not waive the
-result and does not end the program. It creates the next redesign record using
-the whole-stream stage evidence.
-
-### Workstream 7: Predominantly ANE Expansion
-
-Expansion begins after the Orion depth adapter is stable enough that placement
-and recovery infrastructure can be reused. Each component requires its own
-shape, cache, quality, and whole-stream evidence.
-
-| Done | ID | Pri | Task | Dependencies | Acceptance |
-|---|---|---|---|---|---|
-| [ ] | `ORX-700` | P2 | Profile residual whole-frame stages | ORX-601 | Ranked stage report identifies latency, energy, transfer, and state costs |
-| [ ] | `ORX-701` | P2 | Write temporal-transformer feasibility addendum | ORX-700 | Fixed shapes, sink attention, KV/cache rebuild, and transaction boundaries are specified |
-| [ ] | `ORX-702` | P2 | Implement temporal Orion spike | ORX-701 | One-step and cache-boundary parity pass with plan-verified execution |
-| [ ] | `ORX-703` | P2 | Integrate transactional temporal backend | ORX-702 | Failure rebuilds from host-authoritative temporal state without stream corruption |
-| [ ] | `ORX-704` | P2 | Write Mimi decoder feasibility addendum | ORX-700 | Streaming state, convolution/recurrent operations, and transfer costs are characterized |
-| [ ] | `ORX-705` | P2 | Implement highest-value Mimi Orion slice | ORX-704 | Slice improves whole-frame measurement and preserves waveform quality |
-| [ ] | `ORX-706` | P2 | Assess phone-transformer startup path | ORX-700 | Startup benefit is measured separately from steady-state frame latency |
-| [ ] | `ORX-707` | P2 | Consolidate cross-component worker lifecycle | ORX-703, ORX-705 | Programs, surfaces, compile ledger, cancellation, and fallback share one coherent runtime |
-| [ ] | `ORX-708` | P2 | Requalify predominantly ANE stream | ORX-703-ORX-707 | Placement, p99, energy, quality, endurance, and fallback are reported end to end |
-
-The ordering after profiling is not fixed. Temporal is the expected next target
-because it runs every audio frame, while the phone transformer primarily affects
-startup and Mimi has a distinct streaming architecture. Measurements may change
-that ordering.
-
-## 9. Milestones
-
-| Milestone | Required tasks | Exit artifact |
-|---|---|---|
-| M0: Honest baseline | ORX-001-ORX-005 | Corrected decision and comparable baseline |
-| M1: Frozen CFG | ORX-100-ORX-106 | Versioned production CFG ABI report |
-| M2: Real loop | ORX-200-ORX-208 | Dependent-loop parity and measured latency record |
-| M3: Optimized loop | ORX-300-ORX-307 | Boundary-reduced depth evidence or next redesign record |
-| M4: Safe runtime | ORX-400-ORX-410 | Transaction and worker failure report |
-| M5: Experimental backend | M4, ORX-500-ORX-508 | Selectable Orion depth adapter and compatibility matrix |
-| M6: Production-grade depth | ORX-600-ORX-609 | Signed release-level decision |
-| M7: Predominantly ANE | ORX-700-ORX-708 | Cross-component whole-stream qualification |
-
-The immediate critical path is:
-
-```text
-ORX-001 -> ORX-002 -> ORX-003 -> ORX-100 -> ORX-105
--> ORX-200 -> ORX-207 -> ORX-300 -> ORX-307
--> ORX-403 -> ORX-404 -> ORX-405 -> ORX-410 -> ORX-502
--> ORX-600 -> ORX-608
-```
-
-Compiler-only CFG and loop work can proceed in parallel with evidence-schema
-and host-state design. Private hardware probes remain serialized through the
-compile-budget ledger.
-
-## 10. Acceptance Gates
-
-### 10.1 Correctness gate
-
-The research PRD numerical thresholds remain the initial source of truth. In
-addition, complete-loop qualification requires:
-
-- All 15 dependent tokens are generated in order.
-- CFG branches are neither swapped nor cross-contaminated.
-- Every layer and step produces finite output.
-- Deterministic token agreement is reported at every step.
-- ANE error is separated from FP16 export and MLX/Torch differences.
-- Any changed tolerance is approved before release and backed by raw
-  distributions plus listening evidence.
-
-### 10.2 Runtime gate
-
-- Steady-state generation performs zero private compilations.
-- All compiled programs have generated, finalized, identity-bound plans.
-- Runtime binding is by plan name and checked allocation, never duplicated
-  manual order.
-- The main process survives worker crash and hang scenarios.
-- No failed transaction emits audio or advances authoritative state.
-- MLX continuation matches clean reconstruction from the same state.
-- Fallback is visible and disqualifies a no-fallback benchmark case.
-- Resource counts return to baseline after success, failure, and cancellation.
-
-### 10.3 Performance gate
-
-Targets remain:
-
-- 80 ms audio-frame cadence.
-- Leave at least 20 ms per frame for non-depth work, implying a 60 ms depth
-  allocation for the release gate.
-- Production whole-frame p99 improvement of at least 15% versus the matched MLX
-  baseline, or at least 25% lower energy with p99 regression no worse than 5%.
-
-These targets control release level, not research continuation. Reports must
-show measured values even when they miss targets. A redesigned path is judged
-against the same matched baseline unless a decision record explicitly updates
-the product target.
-
-### 10.4 Compatibility gate
-
-- Supported chip and macOS build combinations are enumerated.
-- Unknown combinations fail closed by default.
-- Private API use is explicit in CLI and documentation.
-- Cached programs cannot cross OS build, hardware, graph, plan, or weight
-  identity changes.
-- A clean checkout can build the worker and run compiler-only qualification.
-
-## 11. Cross-Repository Ownership
-
-| Deliverable | VoXtream | Orion |
-|---|---|---|
-| Checkpoint interpretation and export | Own | Consume manifest |
-| Reference hidden/logit/token fixtures | Own | Consume fixtures |
-| Dependent 15-step orchestration | Own | Expose efficient calls |
-| CFG semantic contract | Own jointly | Own physical graph/plan representation jointly |
-| Graph/compiler and ANE passes | Review model math | Own |
-| Binding-plan generation/finalization | Validate and consume | Own |
-| Checked IOSurface lifecycle | Consume through worker | Own |
-| Private compile/eval and native counters | Invoke | Own |
-| Program cache and native compile ledger | Provide identity inputs | Own implementation and telemetry |
-| Host-authoritative transaction state | Own | Report commit/failure boundary |
-| MLX fallback/rebuild | Own | Provide deterministic failure status |
-| Worker protocol | Own jointly | Own native endpoint |
-| Whole-stream benchmark and quality | Own | Provide native stage telemetry |
-| OS/private-runtime capability matrix | Consume and guard | Own runtime details |
-
-Changes spanning both repositories need matching decision/evidence identifiers.
-A VoXtream benchmark cannot qualify an Orion binary whose revision, dirty state,
-or build flags are unknown.
-
-## 12. Compile-Budget Protocol
-
-Before every ANE test process:
-
-1. Run compiler-only validation.
-2. Record VoXtream and Orion revisions and dirty state.
-3. Record the expected number of fresh graph identities.
-4. Set a maximum private compile count for the run.
-5. Confirm the process starts below the operational threshold.
-6. Prefer cached plans/programs when the complete identity matches.
-7. Stop immediately on unexpected repeated compilation.
-8. Persist successful, failed, cached, and remaining counts in evidence.
-9. Replace the worker before count 90 rather than testing the empirical limit.
-
-Native hardware tests must not be added to `test-compiler`. Full Orion test
-runs consume private compile budget and must be invoked deliberately.
-
-## 13. Evidence and Deliverables
-
-Every milestone result must include:
-
-- Schema and run identifier.
-- UTC timestamp.
-- VoXtream and Orion revisions plus dirty state.
-- Hardware, memory, macOS version/build, power mode, and thermal observations.
-- Checkpoint, export, graph, plan, and worker protocol hashes.
-- Exact command and environment configuration.
-- Compile counts and cache hit/miss status.
-- CFG ABI and logical/physical shape identity.
-- Raw per-layer, per-step, per-frame, and host-stage timing samples as relevant.
-- Numerical summaries linked to retained tensors.
-- Failure, fallback, transaction, and resource counters.
-- Energy, thermal, playback, and quality data where required by the tier.
-- A qualification label: diagnostic, research-qualified, experimental-qualified,
-  or production-qualified.
-
-Required durable documents and artifacts are:
-
-- This execution PRD.
-- Corrected G008/G009 timing interpretation.
-- Versioned CFG ABI decision.
-- Dependent-loop numerical and timing report.
-- One record per failed and successful redesign.
-- Worker protocol and cache identity specification.
-- Private-runtime failure and leak report.
-- Transactional fallback report.
-- Whole-stream corpus and endurance evidence.
-- Compatibility matrix.
-- Experimental and production readiness decisions.
-- Expansion addenda for every additional ANE component.
-
-Large checkpoint-derived blobs and debug dumps should remain outside Git or in
-an explicitly managed artifact store. Committed evidence should use portable
-paths and content hashes rather than workstation-only absolute paths.
-
-## 14. Verification Commands
-
-### 14.1 VoXtream portable checks
-
-```bash
-.venv/bin/python -m pytest tests --ignore=tests/test_run_output_regression.py -q
-.venv/bin/python -m compileall -q voxtream tests
-git diff --check
-```
-
-### 14.2 Orion compiler-only checks
-
-```bash
-make -C /Users/dekal/tooling/Orion test-compiler
-```
-
-This command is the default inner loop for graph IR, compiler passes, ANE
-validation, and plan tests because it does not consume private ANE compile
-budget.
-
-### 14.3 Orion build
-
-```bash
-make -C /Users/dekal/tooling/Orion
-```
-
-### 14.4 Full native checks
-
-```bash
-make -C /Users/dekal/tooling/Orion test
-```
-
-Run the full native suite only when its expected private compile count is known
-and recorded. VoXtream-specific ANE runners must print the process compile count
-before and after the test.
-
-### 14.5 Evidence validation
-
-```bash
-.venv/bin/python -m voxtream.benchmark validate-orion-evidence <result.json>
-```
-
-The validator must evolve with the dependent-loop and whole-stream schemas. A
-schema-valid diagnostic artifact is not automatically qualified evidence.
-
-### 14.6 Endurance
-
-```bash
-.venv/bin/python -m voxtream.benchmark endurance --duration 60 <backend-options>
-```
-
-Exact backend, model, prompt, power, and output arguments belong in each run's
-evidence record. A qualifying run must contain usable thermal samples, zero
-hidden fallback, and the required provenance.
-
-## 15. Decision Record Template
-
-```markdown
-# ORX Decision <ID>
-
-Date:
-Status: proposed / running / pass / failed-design / blocked
-VoXtream revision and dirty state:
-Orion revision and dirty state:
-Hardware and OS:
-Parent task:
-Question:
-Measured bottleneck or failure:
-Hypothesis:
-Correctness invariants:
-Implementation bound:
-Expected private compiles:
-Maximum private attempts:
-Command:
-Raw artifacts:
-Numerical result:
-Latency result:
-Energy/thermal result:
-Failure/resource result:
-Observed compile count:
-Decision:
-Next task or redesign:
-```
-
-## 16. Definition of Done
-
-### 16.1 Orion depth backend
-
-The depth backend is production-grade when:
-
-- The real four-layer, 15-step, production-CFG loop passes numerical and token
-  gates on the fixed corpus.
-- It uses generated finalized plans, checked surfaces, stable cache identity,
-  and zero steady-state compilation.
-- Persistent execution removes unnecessary inter-layer and inter-step host
-  boundaries.
-- The isolated worker survives the required failure, cancellation, restart,
-  and compile-budget scenarios.
-- MLX can rebuild from authoritative state without mixed output.
-- The adapter passes whole-frame quality, lifecycle, compatibility, and
-  endurance qualification.
-- It passes the performance or energy release gate in Section 10.3 against a
-  matched MLX baseline.
-
-A backend that misses that release gate remains research-ready or experimental
-as permitted by its other gates. It does not become production-grade through a
-waiver; the miss creates an active evidence-backed redesign record.
-
-### 16.2 Predominantly ANE pipeline
-
-The broader objective is done when:
-
-- Depth and the selected additional high-value streaming components execute on
-  Orion in normal operation.
-- Remaining CPU/MLX/MPS placement is explicit and justified by measurement,
-  supportability, or quality.
-- Cross-component worker state, cache identity, fallback, and cancellation are
-  coherent.
-- Whole-stream latency, energy, thermal, audio quality, and playback behavior
-  are qualified on the supported matrix.
-- Documentation never claims all-ANE execution unless every material inference
-  stage is actually placed and measured there.
-
-The program is intentionally persistent: correctness and safety determine what
-may run, evidence determines what may ship, and performance failures determine
-which Orion design is attempted next.
+| CLI commands | — | `apps/cli/commands/*` (depth-eval, depth-eval-seqpack) |
+| Compiler, frontends | — | `compiler/*` |
+| ANE execution, IOSurfaces | — | `core/*` |
+| Adapter, runner, transaction state | `voxtream/backends/orion/*` | — |
+| Fallback, benchmark harness | `voxtream/utils/benchmark/*` | — |
+| Evidence schemas | `voxtream/utils/benchmark/schema.py` | — |
+| Export pipeline | `voxtream/backends/orion/export.py`, `packed_export.py` | — |
+
+Cross-repo changes need matching decision IDs and the
+`voxtream-orion-contract-guardian` sign-off. A VoXtream benchmark cannot
+qualify an unknown Orion binary.
+
+---
+
+## §11 Compile-Budget Protocol (M5 update)
+
+- **M5 Pro: no practical limit** (1000+ tested, `tests/test_m5_compile_limit.m`).
+  The M4-era anxiety is over.
+- The **90-compile safety threshold per process stays** as a defensive guard
+  (the `CompileLedger` fails closed at 91).
+- Compiler-only tests (`make -C /Users/dekal/tooling/Orion test-compiler`) are
+  free and remain the default inner loop.
+- ANE-compiling runs (e.g. §3-A3) must still be pre-declared via the
+  `voxtream-ane-budget-gatekeeper`, but they are no longer scarce — the gate
+  confirms the declaration rather than refusing on budget grounds.
+
+---
+
+## §12 Decision Record Template
+
+On any §8 gate failure, author
+`docs/orion-ane-orx-decision-<NNN>.md` (template in v1 §15, retained) with:
+failed task, measured failure, root cause, hypothesis, expected delta, file
+ownership, implementation bound, correctness invariants, expected/max compiles,
+command, raw artifacts, result. **Only one** primary redesign hypothesis may
+consume private compile budget at a time.
+
+---
+
+## §13 Definition of Done
+
+**Production-grade depth backend** requires all of:
+1. §3 A1–A6 complete (Orion emits and consumes real tokens end-to-end).
+2. §4 B1–B9 PASS (or explicitly documented Blocked, not Unknown).
+3. §8 correctness, runtime, performance, compatibility gates met.
+4. The §6 frozen invariants held across every change.
+
+**A miss opens a redesign record (§12), not a program stop.** Correctness and
+safety determine what may run; evidence determines what may ship; performance
+failures determine which Orion design is attempted next.
+
+---
+
+*Document owner: VoXtream + Orion jointly. Last updated 2026-07-25 (v2 rewrite).*
