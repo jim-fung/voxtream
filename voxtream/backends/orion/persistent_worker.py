@@ -185,60 +185,57 @@ class PersistentOrionWorker:
         if not (0 <= int(c0_token) < 2050):
             raise ValueError(f"c0_token out of range [0,2050): {c0_token}")
 
-        # Write the hidden-state inputs to a per-frame temp dir.
-        tmpdir = Path(tempfile.mkdtemp(prefix="orion-pw-"))
-        try:
-            cond.tofile(tmpdir / "hidden_cond.fp16.bin")
-            uncond.tofile(tmpdir / "hidden_uncond.fp16.bin")
+        # Encode hidden states as base64 directly in the request — avoids the
+        # ~ms/frame temp-dir file round-trip.
+        import base64
+        cond_b64 = base64.b64encode(cond.tobytes()).decode("ascii")
+        uncond_b64 = base64.b64encode(uncond.tobytes()).decode("ascii")
 
-            frame_id = self._frame_counter
-            self._frame_counter += 1
-            req = {
-                "input_dir": str(tmpdir),
-                "c0": int(c0_token),
-                "gamma": float(cfg_gamma),
-                "frame_id": frame_id,
-            }
-            req_line = (json.dumps(req) + "\n").encode("utf-8")
+        frame_id = self._frame_counter
+        self._frame_counter += 1
+        req = {
+            "hidden_cond_b64": cond_b64,
+            "hidden_uncond_b64": uncond_b64,
+            "c0": int(c0_token),
+            "gamma": float(cfg_gamma),
+            "frame_id": frame_id,
+        }
+        req_line = (json.dumps(req) + "\n").encode("utf-8")
 
-            with self._lock:
-                assert self._proc is not None and self._proc.stdin is not None
-                try:
-                    self._proc.stdin.write(req_line)
-                    self._proc.stdin.flush()
-                except (BrokenPipeError, OSError) as exc:
-                    raise PersistentWorkerError(
-                        f"worker stdin write failed: {exc}"
-                    ) from exc
-                resp_line = self._read_stdout_line(timeout=self._frame_timeout_s)
-                if resp_line is None:
-                    stderr = self._read_stderr_nonblocking() or "(no stderr)"
-                    raise PersistentWorkerError(
-                        f"worker did not respond within {self._frame_timeout_s}s; "
-                        f"stderr: {stderr}"
-                    )
-
+        with self._lock:
+            assert self._proc is not None and self._proc.stdin is not None
             try:
-                resp = json.loads(resp_line)
-            except json.JSONDecodeError as exc:
+                self._proc.stdin.write(req_line)
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
                 raise PersistentWorkerError(
-                    f"worker response was not JSON: {resp_line!r}"
+                    f"worker stdin write failed: {exc}"
                 ) from exc
-            if not resp.get("ok"):
-                err = resp.get("error", "(unknown)")
+            resp_line = self._read_stdout_line(timeout=self._frame_timeout_s)
+            if resp_line is None:
+                stderr = self._read_stderr_nonblocking() or "(no stderr)"
                 raise PersistentWorkerError(
-                    f"worker eval failed (frame {frame_id}): {err}"
+                    f"worker did not respond within {self._frame_timeout_s}s; "
+                    f"stderr: {stderr}"
                 )
-            tokens = resp.get("tokens")
-            if not isinstance(tokens, list) or len(tokens) != NUM_CODEBOOK_STEPS:
-                raise PersistentWorkerError(
-                    f"worker returned malformed tokens: {tokens!r}"
-                )
-            return tuple(int(t) for t in tokens)
-        finally:
-            # Best-effort cleanup; the worker has already consumed the inputs.
-            import shutil
-            shutil.rmtree(tmpdir, ignore_errors=True)
+
+        try:
+            resp = json.loads(resp_line)
+        except json.JSONDecodeError as exc:
+            raise PersistentWorkerError(
+                f"worker response was not JSON: {resp_line!r}"
+            ) from exc
+        if not resp.get("ok"):
+            err = resp.get("error", "(unknown)")
+            raise PersistentWorkerError(
+                f"worker eval failed (frame {frame_id}): {err}"
+            )
+        tokens = resp.get("tokens")
+        if not isinstance(tokens, list) or len(tokens) != NUM_CODEBOOK_STEPS:
+            raise PersistentWorkerError(
+                f"worker returned malformed tokens: {tokens!r}"
+            )
+        return tuple(int(t) for t in tokens)
 
     # -- internal IO helpers ----------------------------------------------
 
