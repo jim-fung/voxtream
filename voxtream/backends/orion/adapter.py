@@ -180,30 +180,24 @@ class DepthOverrideResult:
 
 
 def _hidden_branch_from_current(current: Any, branch: int) -> np.ndarray:
-    """Extract one CFG branch from the pre-depth ``current`` as a wire tensor.
+    """Extract one CFG branch's last_hidden from the pre-depth ``current``.
 
     ``current`` is ``[2, 2, 1024]`` (cond/uncond x [last_hidden, c0_embed] x
-    dim). The Orion wire surface is ``[1, 1024, 1, 32]``: the 1024 channels are
-    the hidden dimension and the 32-length sequence axis is the zero-padded
-    execution bucket (only the first :data:`~voxtream.backends.orion.DECODE_BUCKET`
-    tokens are meaningful). We reshape the branch's flat 2048-element
-    ([2, 1024] -> 2048) hidden into [1, 1024, 1, 2] and zero-pad the sequence
-    axis to 32 to match HIDDEN_SHAPE.
+    dim). The Orion wire surface is ``[1, 1024, 1, 32]`` channel-major:
+    element (channel=c, slot=t) lives at offset ``c*SEQ + t``.
 
-    The Orion depth graph consumes the pre-depth hidden state (last_hidden +
-    c0_embed concatenation) as its input surface; the per-step recurrence is
-    handled inside the ANE program, not by the host.
+    For recurrence mode, only the branch's ``last_hidden`` (slot 0 of the
+    [2, 1024] inner axis) is placed at slot 0 of the surface. The c0 embedding
+    is added by the CLI from ``--c0`` at slot 1, and subsequent sampled-token
+    embeddings fill slots 2..15 during the loop. The rest of the surface is
+    zero-padded.
     """
-    branch_h = np.array(current[branch], copy=True)  # [2, 1024]
-    flat = branch_h.reshape(-1)  # 2048 elements
-    # Reshape to [1, 1024, 1, 2] (1 batch, 1024 channels, 1 height, 2 tokens).
-    shaped = flat.reshape(1, 1024, 1, 2)
-    # Zero-pad the token axis from 2 to HIDDEN_SHAPE[3] (=32).
-    pad_width = HIDDEN_SHAPE[3] - shaped.shape[3]
-    if pad_width > 0:
-        zeros = np.zeros((1, 1024, 1, pad_width), dtype=shaped.dtype)
-        shaped = np.concatenate([shaped, zeros], axis=3)
-    return np.ascontiguousarray(shaped, dtype=np.float16)
+    last_hidden = np.array(current[branch][0], copy=True)  # [1024]
+    # Build a channel-major [1, 1024, 1, 32] surface: slot 0 = last_hidden.
+    surface = np.zeros(HIDDEN_SHAPE, dtype=np.float16)
+    for c in range(HIDDEN_SHAPE[1]):  # 1024 channels
+        surface[0, c, 0, 0] = last_hidden[c]
+    return np.ascontiguousarray(surface, dtype=np.float16)
 
 
 class DepthAdapter:
