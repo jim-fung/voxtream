@@ -345,6 +345,37 @@ class DepthAdapter:
                 pass
             self._persistent_worker = None
 
+    def warmup(self) -> bool:
+        """Pre-start the persistent worker and run one warmup frame.
+
+        Call this after construction (or before the first real frame) so the
+        ~800ms compile + first-frame ANE warmup cost lands here, not on the
+        first real audio frame. Returns True if warmup succeeded.
+
+        Uses zero-valued hidden states and c0=0 — the resulting tokens are
+        discarded; this is purely a compile + ANE cache warmup.
+        """
+        if not self.orion_enabled:
+            return False
+        if self._embeddings_path is None:
+            return False  # no recurrence mode, nothing to warm up
+        try:
+            worker = self._get_persistent_worker()
+            # One warmup frame with zero inputs. Tokens discarded.
+            import numpy as np
+            zeros = np.zeros(HIDDEN_SHAPE, dtype=np.float16)
+            worker.eval_depth_frame(
+                hidden_cond=zeros,
+                hidden_uncond=zeros,
+                c0_token=0,
+                cfg_gamma=self._cfg_gamma,
+            )
+            return True
+        except Exception:
+            # Warmup failure is non-fatal; the first real frame will retry
+            # and either succeed or trigger fallback as normal.
+            return False
+
     # -- generate_frame: the selection point -------------------------------
 
     def generate_frame(self, **kwargs: Any):

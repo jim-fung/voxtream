@@ -136,6 +136,13 @@ class SpeechGenerator:
                 self.logger.info(
                     "Orion depth backend active (hybrid: ANE depth + MLX phone/temporal)"
                 )
+                # Pre-warm the persistent worker (compile + first-frame ANE
+                # cache warmup) so the first real audio frame isn't slow.
+                try:
+                    if selection.adapter.warmup():
+                        self.logger.info("Orion worker warmed up")
+                except Exception as exc:
+                    self.logger.warning("Orion warmup failed: %s", exc)
             else:
                 self.logger.warning(
                     "Orion depth backend requested but unavailable (%s); "
