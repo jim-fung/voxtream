@@ -94,6 +94,7 @@ def select_depth_backend(
     max_compiles_per_frame: int = 3,
     cache_identity: dict[str, Any] | None = None,
     fail_closed: bool = True,
+    seqpack_export_dir: Path | str | None = None,
     **adapter_kwargs: Any,
 ) -> DepthBackendSelection:
     """Select a depth backend, constructing the Orion adapter if requested.
@@ -195,6 +196,7 @@ def select_depth_backend(
         export_dir=export_path,
         enable_orion=True,
         max_compiles=max_compiles_per_frame,
+        seqpack_export_dir=seqpack_export_dir,
         **adapter_kwargs,
     )
     # Cache the selection-time probe on the adapter so the first frame doesn't

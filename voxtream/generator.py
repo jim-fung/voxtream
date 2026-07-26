@@ -59,6 +59,7 @@ class SpeechGenerator:
         orion_export_dir: str | None = None,
         orion_embeddings_path: str | None = None,
         orion_audio_head_path: str | None = None,
+        orion_seqpack_export_dir: str | None = None,
     ):
         self.config = config
         self.logger = logging.getLogger("voxtream")
@@ -128,6 +129,7 @@ class SpeechGenerator:
                 audio_head_path=orion_audio_head_path,
                 max_compiles_per_frame=20,
                 fail_closed=False,  # generator must serve frames; fall back to MLX
+                seqpack_export_dir=orion_seqpack_export_dir,
             )
             if selection.adapter is not None:
                 self.model = selection.adapter

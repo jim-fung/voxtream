@@ -243,6 +243,7 @@ class DepthAdapter:
         embeddings_path: Path | str | None = None,
         audio_head_path: Path | str | None = None,
         cfg_gamma: float = 3.0,
+        seqpack_export_dir: Path | str | None = None,
     ) -> None:
         self._mlx = mlx_adapter
         self._runner = orion_runner
@@ -257,6 +258,10 @@ class DepthAdapter:
         self._embeddings_path = embeddings_path
         self._audio_head_path = audio_head_path
         self._cfg_gamma = float(cfg_gamma)
+        # Seqpack: when seqpack_export_dir is supplied, the persistent worker
+        # packs both CFG branches into one [1,1024,1,64] surface, halving ANE
+        # evals (64ms -> ~32ms/frame). Uses the seqpack export (4 layer_seqpack.blob).
+        self._seqpack_export_dir = seqpack_export_dir
         self._frame_counter = 0
         # Lazy-started persistent worker (compile-once, serve-many). Spawns
         # `orion depth-serve` on first use; the worker stays alive for the
@@ -318,11 +323,14 @@ class DepthAdapter:
         from voxtream.backends.orion.persistent_worker import (
             PersistentOrionWorker,
         )
+        # Seqpack uses a different export dir (with layer_seqpack.blob files).
+        export_dir = self._seqpack_export_dir or self._export_dir
         worker = PersistentOrionWorker(
-            export_dir=self._export_dir,
+            export_dir=export_dir,
             embeddings_path=self._embeddings_path,
             audio_head_path=self._audio_head_path,
             max_compiles=self._max_compiles,
+            seqpack=self._seqpack_export_dir is not None,
         )
         worker.start()
         self._persistent_worker = worker

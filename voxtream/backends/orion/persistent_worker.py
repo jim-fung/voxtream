@@ -64,6 +64,7 @@ class PersistentOrionWorker:
         max_compiles: int = 20,
         startup_timeout_s: float = 60.0,
         frame_timeout_s: float = 30.0,
+        seqpack: bool = False,
     ) -> None:
         self._export_dir = Path(export_dir)
         self._embeddings_path = Path(embeddings_path)
@@ -76,6 +77,7 @@ class PersistentOrionWorker:
         self._max_compiles = int(max_compiles)
         self._startup_timeout_s = float(startup_timeout_s)
         self._frame_timeout_s = float(frame_timeout_s)
+        self._seqpack = bool(seqpack)
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._compile_count: int = 0
@@ -97,6 +99,8 @@ class PersistentOrionWorker:
         ]
         if self._audio_head_path is not None:
             cmd += ["--audio-head", str(self._audio_head_path)]
+        if self._seqpack:
+            cmd += ["--seqpack"]
         # The worker reads JSON requests from stdin, writes JSON responses to
         # stdout, and logs to stderr. Use pipes for both; we read line-by-line.
         self._proc = subprocess.Popen(
