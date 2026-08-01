@@ -19,4 +19,7 @@ benchmarks/orion-depth-export/
 benchmarks/orion-depth-export-v14/
 benchmarks/orion-depth-export-v15/
 benchmarks/orion-depth-export-v16/
+benchmarks/orion-depth-export-v16-canonical/
+benchmarks/orion-depth-export-canonical-seqpack/
+benchmarks/orion-depth-export-seqpack/
 benchmarks/orion-aggregate-layer-debug/
