@@ -459,8 +459,9 @@ def validate_execution_trace(
         completions = []
     delay = data.get("audio_delay_frames")
     delay_for_validation = delay if _is_nonnegative_int(delay) else 0
+    capability = data.get("capability") if isinstance(data.get("capability"), Mapping) else None
     for index, record in enumerate(completions):
-        _validate_completion(record, index, delay_for_validation, problems)
+        _validate_completion(record, index, delay_for_validation, capability, problems)
 
     emissions = data.get("frame_emissions")
     if not isinstance(emissions, list):
@@ -515,7 +516,8 @@ def validate_execution_trace(
 
 
 def _validate_completion(
-    value: Any, index: int, audio_delay_frames: int, problems: list[str]
+    value: Any, index: int, audio_delay_frames: int,
+    capability: Mapping[str, Any] | None, problems: list[str]
 ) -> None:
     path = f"frame_completions[{index}]"
     keys = {
@@ -615,6 +617,23 @@ def _validate_completion(
         if is_capability_fallback:
             # Selection-time Orion capability refusal never reaches the worker,
             # so no native receipt is possible. Require error metadata instead.
+            # Cross-check against the trace's capability context to prevent a
+            # runtime failure from masquerading as a capability fallback.
+            if capability is not None:
+                cap_available = capability.get("capability_available")
+                if cap_available is not False:
+                    problems.append(
+                        f"{path}.capability fallback requires capability_available false"
+                    )
+                failed_gate = capability.get("capability_failed_gate")
+                if not _is_nonempty_string(failed_gate):
+                    problems.append(
+                        f"{path}.capability fallback requires capability_failed_gate"
+                    )
+                elif f"capability-probe-failed:{failed_gate}" != fallback_reason:
+                    problems.append(
+                        f"{path}.capability fallback reason does not match failed gate"
+                    )
             if receipt is not None:
                 problems.append(f"{path}.capability fallback cannot carry a receipt")
             for name in ("error_code", "fallback_reason"):
@@ -726,7 +745,7 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
         _validate_tokens(value.get("tokens"), path, problems)
         tokens = value.get("tokens")
         if isinstance(tokens, list) and len(tokens) == 15 and all(
-            _is_nonnegative_int(token) and token < 2048 for token in tokens
+            _is_nonnegative_int(token) and token < 2050 for token in tokens
         ):
             token_digest = hashlib.sha256(
                 b"".join(struct.pack("<i", token) for token in tokens)
@@ -843,9 +862,9 @@ def _validate_tokens(value: Any, path: str, problems: list[str]) -> None:
     if (
         not isinstance(value, list)
         or len(value) != 15
-        or any(not _is_nonnegative_int(token) or token >= 2048 for token in value)
+        or any(not _is_nonnegative_int(token) or token >= 2050 for token in value)
     ):
-        problems.append(f"{path}.tokens must be an array of 15 uint11 values")
+        problems.append(f"{path}.tokens must be an array of 15 values in [0, 2050)")
 
 
 def _receipt_digest_is_computable(receipt: Mapping[str, Any]) -> bool:
@@ -947,7 +966,7 @@ def _validate_receipt_chain(
         else:
             if receipt.get("previous_receipt_sha256") != previous.get("receipt_sha256"):
                 problems.append(f"frame_completions[{index}].receipt.previous_receipt_sha256 breaks receipt chain")
-            for name in ("worker_session_id", "stream_session_id", "request_id"):
+            for name in ("worker_session_id", "stream_session_id"):
                 if receipt.get(name) != previous.get(name):
                     problems.append(f"frame_completions[{index}].receipt.{name} breaks receipt identity")
             for name in ("logical_frame_id", "request_sequence"):
