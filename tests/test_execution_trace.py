@@ -1,0 +1,398 @@
+"""Schema, collector, and strict validation tests for execution trace v1.0."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from copy import deepcopy
+from dataclasses import replace
+
+import pytest
+
+from voxtream.execution_trace import (
+    EXECUTION_TRACE_SCHEMA_ID,
+    ExecutionCapabilityContext,
+    ExecutionFrameCompletion,
+    ExecutionReceiptFields,
+    ExecutionTraceCollector,
+    validate_execution_trace,
+)
+from voxtream.execution_trace import _normative_receipt_sha256, _receipt_to_dict
+
+
+TOKEN_DIGEST = hashlib.sha256(
+    b"".join(token.to_bytes(4, "little", signed=True) for token in range(1, 16))
+).hexdigest()
+
+
+def _receipt(*, success: bool = True) -> ExecutionReceiptFields:
+    expected = 150
+    programs = {
+        f"layer{i}": {
+            "expected": 30,
+            "actual": 30 if success else (1 if i == 0 else 0),
+            "successful": 30 if success else 0,
+            "failed": 0 if success else (1 if i == 0 else 0),
+        }
+        for i in range(4)
+    }
+    programs["final_norm"] = {
+        "expected": 30,
+        "actual": 30 if success else 0,
+        "successful": 30 if success else 0,
+        "failed": 0,
+    }
+    receipt = ExecutionReceiptFields(
+        protocol_version=2,
+        receipt_schema="voxtream.orion.depth-operational-receipt/2",
+        ok=success,
+        error=None if success else "private-evaluation-failed",
+        worker_session_id="550e8400-e29b-41d4-a716-446655440000",
+        stream_session_id="stream",
+        logical_frame_id=0,
+        request_id="request",
+        request_sequence=0,
+        challenge_nonce="1" * 64,
+        hidden_cond_sha256="2" * 64,
+        hidden_uncond_sha256="3" * 64,
+        semantic_request_sha256="4" * 64,
+        program_set_digest="5" * 64,
+        previous_receipt_sha256="0" * 64,
+        private_invocation_known=True,
+        private_invocations_expected=expected,
+        private_invocations_actual=expected if success else 1,
+        private_invocations_successful=expected if success else 0,
+        private_invocations_failed=0 if success else 1,
+        private_invocations_by_program=programs,
+        compile_count_before=5,
+        compile_count_after=5,
+        compile_count_delta=0,
+        native_fallback_used=False,
+        frame_start_monotonic_ns=100,
+        frame_end_monotonic_ns=200,
+        frame_duration_ns=100,
+        token_sha256=TOKEN_DIGEST if success else None,
+        tokens_bin_sha256=TOKEN_DIGEST if success else None,
+        output_placement="host-memory+atomic-tokens-bin",
+        receipt_sha256="0" * 64,
+        tokens=tuple(range(1, 16)) if success else None,
+    )
+    return replace(receipt, receipt_sha256=_normative_receipt_sha256(_receipt_to_dict(receipt)))
+
+
+def _capability() -> ExecutionCapabilityContext:
+    return ExecutionCapabilityContext(
+        requested_backend="orion",
+        selected_backend="orion",
+        transformer_backend="mlx",
+        capability_available=True,
+        capability_checked_gates=("platform", "orion_binary"),
+    )
+
+
+
+def _successful_trace_data() -> dict:
+    collector = ExecutionTraceCollector()
+    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="orion-depth-mlx-phone-temporal",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="succeeded",
+            error_code=None,
+            error_detail=None,
+            transaction_outcome="committed",
+            depth_tokens_sha256=TOKEN_DIGEST,
+            delayed_by_codec=False,
+            receipt=_receipt(),
+        )
+    )
+    return collector.finalize("completed").to_dict()
+    collector = ExecutionTraceCollector()
+    collector.begin_request(_capability(), audio_delay_frames=1)
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="orion-depth-mlx-phone-temporal",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="succeeded",
+            error_code=None,
+            error_detail=None,
+            transaction_outcome="committed",
+            depth_tokens_sha256=TOKEN_DIGEST,
+            delayed_by_codec=True,
+            receipt=_receipt(),
+        )
+    )
+    trace = collector.finalize("completed")
+    encoded = trace.to_canonical_json()
+    decoded = json.loads(encoded)
+    assert decoded["schema_id"] == EXECUTION_TRACE_SCHEMA_ID
+    assert decoded["capability"]["capability_checked_gates"] == [
+        "platform",
+        "orion_binary",
+    ]
+    assert decoded["frame_completions"][0]["attempted_backend"] == "orion"
+    assert decoded["frame_completions"][0]["actual_backend"] == "orion-depth-mlx-phone-temporal"
+    assert validate_execution_trace(decoded).passed
+
+
+def test_unknown_fields_and_unknown_enums_never_pass():
+    collector = ExecutionTraceCollector()
+    collector.begin_request(_capability(), audio_delay_frames=0)
+    trace = collector.finalize("completed").to_dict()
+    trace["unknown"] = True
+    trace["request_status"] = "future-status"
+    result = validate_execution_trace(trace)
+    assert not result.passed
+    assert any("unknown" in problem for problem in result.problems)
+    assert any("request_status" in problem for problem in result.problems)
+
+
+def test_success_receipt_requires_exact_actual_private_invocations():
+    collector = ExecutionTraceCollector()
+    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="orion-depth-mlx-phone-temporal",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="succeeded",
+            error_code=None,
+            error_detail=None,
+            transaction_outcome="committed",
+            depth_tokens_sha256=TOKEN_DIGEST,
+            delayed_by_codec=False,
+            receipt=_receipt(),
+        )
+    )
+    data = collector.finalize("completed").to_dict()
+    data["frame_completions"][0]["receipt"]["private_invocations_by_program"][
+        "layer0"
+    ]["actual"] = 29
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("exact successful private invocations" in p for p in result.problems)
+
+
+def test_orion_success_requires_matching_token_digests_and_committed_transaction():
+    collector = ExecutionTraceCollector()
+    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="orion-depth-mlx-phone-temporal",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="succeeded",
+            error_code=None,
+            error_detail=None,
+            transaction_outcome="committed",
+            depth_tokens_sha256="8" * 64,
+            delayed_by_codec=False,
+            receipt=_receipt(),
+        )
+    )
+    result = validate_execution_trace(collector.finalize("completed"))
+    assert not result.passed
+    assert any("depth token hash" in problem for problem in result.problems)
+
+
+def test_failure_receipt_is_preserved_on_recovered_mlx_frame():
+    collector = ExecutionTraceCollector()
+    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="mlx",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="recovered",
+            error_code="ERR_EVAL_FAILED",
+            error_detail="private-evaluation-failed",
+            transaction_outcome="recovered",
+            depth_tokens_sha256="9" * 64,
+            delayed_by_codec=False,
+            fallback_reason="persistent-worker-failed:PersistentWorkerEvalError",
+            receipt=_receipt(success=False),
+        )
+    )
+    trace = collector.finalize("completed")
+    assert validate_execution_trace(trace).passed
+    receipt = trace.to_dict()["frame_completions"][0]["receipt"]
+    assert receipt["ok"] is False
+    assert receipt["error"] == "private-evaluation-failed"
+
+
+def test_foundational_completion_fields_have_strict_types():
+    data = _successful_trace_data()
+    completion = data["frame_completions"][0]
+    completion["requested_backend"] = 1
+    completion["attempt_count"] = True
+    completion["delayed_by_codec"] = "false"
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("requested_backend" in problem for problem in result.problems)
+    assert any("attempt_count" in problem for problem in result.problems)
+    assert any("delayed_by_codec" in problem for problem in result.problems)
+
+
+def test_recovered_mlx_requires_failed_orion_receipt_and_recovery_state():
+    data = _successful_trace_data()
+    completion = data["frame_completions"][0]
+    completion.update(
+        actual_backend="mlx",
+        attempted_backend="mlx",
+        attempt_outcome="succeeded",
+        transaction_outcome="committed",
+    )
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("failed receipt" in problem for problem in result.problems)
+    assert any("requested and attempted Orion" in problem for problem in result.problems)
+    assert any("recovered state" in problem for problem in result.problems)
+
+
+def test_receipt_identity_output_and_arithmetic_are_validated():
+    data = _successful_trace_data()
+    receipt = data["frame_completions"][0]["receipt"]
+    receipt["worker_session_id"] = "not-a-uuid"
+    receipt["stream_session_id"] = ""
+    receipt["output_placement"] = "wrong"
+    receipt["private_invocations_actual"] = 149
+    receipt["compile_count_after"] = 6
+    receipt["frame_end_monotonic_ns"] = 199
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("worker_session_id" in problem for problem in result.problems)
+    assert any("stream_session_id" in problem for problem in result.problems)
+    assert any("output_placement" in problem for problem in result.problems)
+    assert any("program totals" in problem for problem in result.problems)
+    assert any("compile_count_delta" in problem for problem in result.problems)
+    assert any("frame_duration_ns" in problem for problem in result.problems)
+    collector = ExecutionTraceCollector()
+    try:
+        collector.snapshot()
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("unstarted collector must not produce a trace")
+    collector.begin_request(_capability(), audio_delay_frames=0)
+    assert collector.finalize("early-close").request_status == "early-close"
+
+    failed = ExecutionTraceCollector()
+    failed.begin_request(_capability(), audio_delay_frames=0)
+    trace = failed.finalize(
+        "exception", error_type="RuntimeError", error_detail="boom"
+    )
+    assert validate_execution_trace(trace).passed
+
+
+def _pure_trace_data(actual_backend: str = "mlx") -> dict:
+    collector = ExecutionTraceCollector()
+    collector.begin_request(
+        ExecutionCapabilityContext(
+            requested_backend="default",
+            selected_backend=actual_backend,
+            transformer_backend=actual_backend,
+        ),
+        audio_delay_frames=0,
+    )
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=None,
+            requested_backend="default",
+            actual_backend=actual_backend,
+            attempt_count=1,
+            attempted_backend=actual_backend,
+            attempt_outcome="succeeded",
+            error_code=None,
+            error_detail=None,
+            transaction_outcome="not-applicable",
+            depth_tokens_sha256=TOKEN_DIGEST,
+            delayed_by_codec=False,
+        )
+    )
+    return collector.finalize("completed").to_dict()
+
+
+def test_hybrid_orion_actual_backend_requires_receipt():
+    data = _successful_trace_data()
+    data["frame_completions"][0]["receipt"] = None
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("requires a receipt" in problem for problem in result.problems)
+
+
+@pytest.mark.parametrize("backend", ["mlx", "torch"])
+def test_pure_ml_backend_success_does_not_require_receipt(backend):
+    assert validate_execution_trace(_pure_trace_data(backend)).passed
+
+
+def test_backend_vocabulary_and_nullable_capability_are_strict():
+    data = _pure_trace_data()
+    data["capability"]["selected_backend"] = "gpu"
+    data["capability"]["capability_available"] = "unknown"
+    data["capability"]["capability_detail"] = ""
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("selected_backend is unknown" in problem for problem in result.problems)
+    assert any("capability_available must be null or boolean" in problem for problem in result.problems)
+    assert any("capability_detail must be null or non-empty string" in problem for problem in result.problems)
+
+
+def test_collector_rejects_delayed_and_duplicate_emissions():
+    collector = ExecutionTraceCollector()
+    collector.begin_request(_capability(), audio_delay_frames=1)
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0, adapter_frame_id=0, requested_backend="orion",
+            actual_backend="orion-depth-mlx-phone-temporal", attempt_count=1,
+            attempted_backend="orion", attempt_outcome="succeeded", error_code=None,
+            error_detail=None, transaction_outcome="committed",
+            depth_tokens_sha256=TOKEN_DIGEST, delayed_by_codec=True, receipt=_receipt(),
+        )
+    )
+    with pytest.raises(ValueError, match="delayed"):
+        collector.record_emission(0)
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=1, adapter_frame_id=1, requested_backend="orion",
+            actual_backend="orion-depth-mlx-phone-temporal", attempt_count=1,
+            attempted_backend="orion", attempt_outcome="succeeded", error_code=None,
+            error_detail=None, transaction_outcome="committed",
+            depth_tokens_sha256=TOKEN_DIGEST, delayed_by_codec=False, receipt=_receipt(),
+        )
+    )
+    collector.record_emission(1)
+    with pytest.raises(ValueError, match="already been emitted"):
+        collector.record_emission(1)
+
+
+def test_terminal_error_fields_are_strictly_nullable_and_typed():
+    data = _pure_trace_data()
+    data["terminal_error_type"] = 1
+    data["terminal_error_detail"] = None
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("terminal_error_type must be null or non-empty string" in problem for problem in result.problems)
+    data["request_status"] = "exception"
+    data["terminal_error_type"] = "RuntimeError"
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("terminal_error_detail" in problem for problem in result.problems)

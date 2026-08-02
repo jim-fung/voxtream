@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import time
 from contextlib import nullcontext
@@ -115,6 +116,12 @@ class SpeechGenerator:
 
         self.model = model
         self.transformer_backend = transformer_backend
+        self.requested_depth_backend = depth_backend
+        self.depth_backend_selection = None
+        self.depth_backend_capability = None
+        self.depth_backend_selected = (
+            "mlx" if transformer_backend == "mlx" else "torch"
+        )
         # Orion depth backend: wrap the MLX adapter so depth frames run on the
         # ANE via the Orion subprocess. Phone/temporal stay on MLX. On any
         # Orion failure the adapter falls back to MLX depth (ORX-404).
@@ -130,6 +137,11 @@ class SpeechGenerator:
                 max_compiles_per_frame=20,
                 fail_closed=False,  # generator must serve frames; fall back to MLX
                 seqpack_export_dir=orion_seqpack_export_dir,
+            )
+            self.depth_backend_selection = selection
+            self.depth_backend_capability = selection.capability
+            self.depth_backend_selected = (
+                "orion" if selection.adapter is not None else "mlx"
             )
             if selection.adapter is not None:
                 self.model = selection.adapter
@@ -237,6 +249,104 @@ class SpeechGenerator:
         self._prompt_cache: dict[tuple, tuple] = {}
         self._prompt_cache_enabled = getattr(config, "cache_prompt", False)
 
+
+    def _record_execution_completion(self, collector, idx: int, frame) -> None:
+        """Capture authoritative backend outcome immediately after model return."""
+        from voxtream.execution_trace import (
+            ExecutionFrameCompletion,
+            ExecutionReceiptFields,
+        )
+
+        if hasattr(frame, "detach"):
+            frame_np = frame.detach().cpu().numpy()
+        else:
+            frame_np = np.asarray(frame)
+        depth_rows = np.asarray(frame_np)[..., 1:].reshape(-1, 15)
+        if depth_rows.shape[1] != 15:
+            raise ValueError("completed frame must contain exactly 15 depth tokens")
+        depth_tokens = depth_rows[0]
+        depth_bytes = np.asarray(depth_tokens, dtype=np.dtype("<i4")).tobytes()
+        depth_hash = hashlib.sha256(depth_bytes).hexdigest()
+        telemetry = (
+            self.model.last_telemetry() if hasattr(self.model, "last_telemetry") else None
+        )
+        if telemetry is None:
+            selection_unavailable = (
+                self.requested_depth_backend == "orion"
+                and self.depth_backend_selection is not None
+                and getattr(self.depth_backend_selection, "adapter", None) is None
+            )
+            if selection_unavailable:
+                capability = self.depth_backend_capability
+                gate = getattr(capability, "failed_gate", None) or "unavailable"
+                detail = getattr(capability, "detail", None)
+                reason = f"capability-probe-failed:{gate}"
+                record = ExecutionFrameCompletion(
+                    model_frame_index=idx,
+                    adapter_frame_id=idx,
+                    requested_backend="orion",
+                    actual_backend="mlx",
+                    attempt_count=1,
+                    attempted_backend="orion",
+                    attempt_outcome="recovered",
+                    error_code=reason,
+                    error_detail=detail,
+                    transaction_outcome="recovered",
+                    depth_tokens_sha256=depth_hash,
+                    delayed_by_codec=idx < self.config.audio_delay_frames,
+                    fallback_reason=reason,
+                )
+            else:
+                actual = "mlx" if self.transformer_backend == "mlx" else "torch"
+                record = ExecutionFrameCompletion(
+                    model_frame_index=idx,
+                    adapter_frame_id=None,
+                    requested_backend=self.requested_depth_backend,
+                    actual_backend=actual,
+                    attempt_count=1,
+                    attempted_backend=actual,
+                    attempt_outcome="succeeded",
+                    error_code=None,
+                    error_detail=None,
+                    transaction_outcome="not-applicable",
+                    depth_tokens_sha256=depth_hash,
+                    delayed_by_codec=idx < self.config.audio_delay_frames,
+                )
+        else:
+            receipt = (
+                ExecutionReceiptFields.from_receipt(telemetry.receipt)
+                if telemetry.receipt is not None
+                else None
+            )
+            if (
+                receipt is not None
+                and receipt.ok
+                and (
+                    depth_hash != receipt.token_sha256
+                    or depth_hash != receipt.tokens_bin_sha256
+                )
+            ):
+                raise ValueError(
+                    "completed Orion depth-token hash does not match validated receipt"
+                )
+            record = ExecutionFrameCompletion(
+                model_frame_index=idx,
+                adapter_frame_id=telemetry.adapter_frame_id,
+                requested_backend=telemetry.requested_backend,
+                actual_backend=telemetry.active_backend,
+                attempt_count=telemetry.attempt_count,
+                attempted_backend=telemetry.attempted_backend,
+                attempt_outcome=telemetry.attempt_outcome,
+                error_code=telemetry.error_code,
+                error_detail=telemetry.error_detail,
+                transaction_outcome=telemetry.transaction_outcome,
+                depth_tokens_sha256=depth_hash,
+                delayed_by_codec=idx < self.config.audio_delay_frames,
+                fallback_reason=telemetry.fallback_reason,
+                receipt=receipt,
+            )
+        collector.record_completion(record)
+
     def _warn_unquantized_mlx(self, transformer_backend: str, quantize: int) -> None:
         """Warn when MLX runs without the benchmarked INT4 group-32 config.
 
@@ -275,10 +385,15 @@ class SpeechGenerator:
         min_streaming_rtf: float = None,
         profiler=None,
         capture=None,
+        execution_trace=None,
     ) -> Generator[
         tuple[np.ndarray, float] | tuple[np.ndarray, float, Dict], None, None
     ]:
-        """Stream audio frames; guarantees profiler/Mimi cleanup on early exit."""
+        """Stream audio without changing the existing yielded tuple shapes.
+
+        An optional ``execution_trace`` collector records model-frame completion
+        and request finalization out of band.
+        """
         if profiler is not None:
             profiler.mark_request_start()
         try:
@@ -292,7 +407,23 @@ class SpeechGenerator:
                 min_streaming_rtf=min_streaming_rtf,
                 profiler=profiler,
                 capture=capture,
+                execution_trace=execution_trace,
             )
+        except GeneratorExit:
+            if execution_trace is not None:
+                execution_trace.finalize("early-close")
+            raise
+        except BaseException as exc:
+            if execution_trace is not None:
+                execution_trace.finalize(
+                    "exception",
+                    error_type=type(exc).__name__,
+                    error_detail=str(exc),
+                )
+            raise
+        else:
+            if execution_trace is not None:
+                execution_trace.finalize("completed")
         finally:
             if profiler is not None:
                 # No-op when the last frame was already ended before yield;
@@ -315,6 +446,7 @@ class SpeechGenerator:
         min_streaming_rtf: float = None,
         profiler=None,
         capture=None,
+        execution_trace=None,
     ) -> Generator[
         tuple[np.ndarray, float] | tuple[np.ndarray, float, Dict], None, None
     ]:
@@ -323,6 +455,34 @@ class SpeechGenerator:
             self.config.enhance_prompt if enhance_prompt is None else enhance_prompt
         )
         apply_vad = self.config.apply_vad if apply_vad is None else apply_vad
+        if execution_trace is not None:
+            from voxtream.execution_trace import ExecutionCapabilityContext
+
+            capability = self.depth_backend_capability
+            selected = self.depth_backend_selected
+            execution_trace.begin_request(
+                ExecutionCapabilityContext(
+                    requested_backend=self.requested_depth_backend,
+                    selected_backend=selected,
+                    transformer_backend=self.transformer_backend,
+                    capability_available=(
+                        capability.available if capability is not None else None
+                    ),
+                    capability_failed_gate=(
+                        capability.failed_gate if capability is not None else None
+                    ),
+                    capability_detail=(
+                        capability.detail if capability is not None else None
+                    ),
+                    capability_checked_gates=(
+                        capability.checked_gates if capability is not None else ()
+                    ),
+                    capability_orion_revision=(
+                        capability.orion_revision if capability is not None else None
+                    ),
+                ),
+                audio_delay_frames=self.config.audio_delay_frames,
+            )
 
         # Profiler helpers (zero-overhead when profiler is None)
         _noop = nullcontext()
@@ -513,6 +673,9 @@ class SpeechGenerator:
                     capture=capture,
                 )
 
+            if execution_trace is not None:
+                self._record_execution_completion(execution_trace, idx, frame)
+
             pred_shift_int = int(pred_shift.item())
 
             spk_rate_state = update_speaking_rate_history(
@@ -558,6 +721,8 @@ class SpeechGenerator:
                 phone_emb_indices = frame_state.phone_emb_indices
 
             if idx >= self.config.audio_delay_frames:
+                if execution_trace is not None:
+                    execution_trace.record_emission(idx)
                 if profiler is not None:
                     profiler.mark_first_frame()
                     # End inference timing before suspension at yield so slow

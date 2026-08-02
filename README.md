@@ -133,6 +133,37 @@ audio_frames = [audio_frame for audio_frame, _ in speech_stream]
 sf.write('full_stream_2sps.wav', np.concatenate(audio_frames), config.mimi_sr)
 ```
 
+#### Optional per-frame Orion execution trace
+
+`generate_stream` accepts an optional collector without changing either yielded
+tuple shape:
+
+```python
+from voxtream.execution_trace import (
+    ExecutionTraceCollector,
+    validate_execution_trace,
+)
+
+collector = ExecutionTraceCollector()
+audio_frames = [
+    frame
+    for frame, _ in speech_generator.generate_stream(
+        prompt_audio_path=Path('assets/audio/english_male.wav'),
+        text="Trace this request.",
+        execution_trace=collector,
+    )
+]
+trace = collector.snapshot()
+assert validate_execution_trace(trace).passed
+print(trace.to_canonical_json())
+```
+
+The trace is host-authoritative operational provenance. A validated Orion
+protocol-v2 receipt proves the worker's exact recorded private-program invocation
+counts, identities, token digests, and receipt chain for that frame. It is not an
+independent certification of physical ANE hardware behavior; capability-time or
+runtime fallback is reported as MLX recovery rather than an attested Orion frame.
+
 ### Gradio demo
 
 To start a gradio web-demo run:
