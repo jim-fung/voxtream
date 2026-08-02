@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import patch
 
@@ -42,6 +43,11 @@ from voxtream.backends.orion.adapter import (
 from voxtream.backends.orion.capability import CapabilityReport
 from voxtream.backends.orion.errors import OrionError
 from voxtream.backends.orion.ledger import CompileLedger
+from voxtream.backends.orion.persistent_worker import (
+    OrionFrameReceipt,
+    OrionProgramEvalCounts,
+    PersistentWorkerEvalError,
+)
 from voxtream.backends.orion.runner import (
     HIDDEN_SHAPE,
     OrionDepthEvalRequest,
@@ -107,6 +113,7 @@ class FakeMlxAdapter:
     # continuation ran from the pre-depth state.
     last_fallback_current: Any = None
     generate_frame_call_count: int = 0
+    fail_after_fallback: bool = False
 
     def generate_frame(
         self,
@@ -150,6 +157,8 @@ class FakeMlxAdapter:
             # Fallback signal (depth_tokens is None): fall through to the MLX
             # depth loop below, reading from the SAME ``tagged`` current.
             self.last_fallback_current = tagged
+            if self.fail_after_fallback:
+                raise RuntimeError("simulated MLX recovery failure")
 
         # In-process MLX depth loop (the ORX-404 continuation path).
         tokens = self._run_depth_loop(tagged, config)
@@ -298,6 +307,73 @@ def _kwargs() -> dict:
     )
 
 
+def _native_receipt(*, success: bool = True) -> OrionFrameReceipt:
+    tokens = tuple(100 + i for i in range(NUM_CODEBOOK_STEPS)) if success else None
+    counts = {
+        f"layer{i}": OrionProgramEvalCounts(
+            expected=30,
+            actual=30 if success else (1 if i == 0 else 0),
+            successful=30 if success else 0,
+            failed=0 if success else (1 if i == 0 else 0),
+        )
+        for i in range(4)
+    }
+    counts["final_norm"] = OrionProgramEvalCounts(
+        expected=30,
+        actual=30 if success else 0,
+        successful=30 if success else 0,
+        failed=0,
+    )
+    return OrionFrameReceipt(
+        protocol_version=2,
+        receipt_schema="voxtream.orion.depth-operational-receipt/2",
+        ok=success,
+        error=None if success else "private-evaluation-failed",
+        worker_session_id="550e8400-e29b-41d4-a716-446655440000",
+        stream_session_id="stream",
+        logical_frame_id=0,
+        request_id="request",
+        request_sequence=0,
+        challenge_nonce="1" * 64,
+        hidden_cond_sha256="2" * 64,
+        hidden_uncond_sha256="3" * 64,
+        semantic_request_sha256="4" * 64,
+        program_set_digest="5" * 64,
+        previous_receipt_sha256="0" * 64,
+        private_invocation_known=True,
+        private_invocations_expected=150,
+        private_invocations_actual=150 if success else 1,
+        private_invocations_successful=150 if success else 0,
+        private_invocations_failed=0 if success else 1,
+        private_invocations_by_program=counts,
+        compile_count_before=5,
+        compile_count_after=5,
+        compile_count_delta=0,
+        native_fallback_used=False,
+        frame_start_monotonic_ns=100,
+        frame_end_monotonic_ns=200,
+        frame_duration_ns=100,
+        tokens=tokens,
+        token_sha256="6" * 64 if success else None,
+        tokens_bin_sha256="6" * 64 if success else None,
+        output_placement="host-memory+atomic-tokens-bin",
+        receipt_sha256="7" * 64,
+    )
+
+
+class _FakePersistentWorker:
+    def __init__(self, receipt: OrionFrameReceipt, *, fail: bool = False) -> None:
+        self.receipt = receipt
+        self.fail = fail
+        self.calls = []
+
+    def eval_depth_frame(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.fail:
+            raise PersistentWorkerEvalError("native eval failed", receipt=self.receipt)
+        return self.receipt
+
+
 # ---------------------------------------------------------------------------
 # Tests: passthrough / disabled
 # ---------------------------------------------------------------------------
@@ -419,6 +495,85 @@ def test_successful_eval_records_ledger_compiles():
         )
     adapter.generate_frame(**_kwargs())
     assert ledger.successful == 2
+
+
+def test_persistent_success_carries_validated_receipt_in_telemetry():
+    mlx = FakeMlxAdapter()
+    runner = FakeRunner(mode="success")
+    native = _native_receipt()
+    worker = _FakePersistentWorker(native)
+    with patch("voxtream.backends.orion.adapter.probe_capability", _probe_passing):
+        adapter = DepthAdapter(
+            mlx,
+            orion_runner=runner,
+            export_dir=Path("/tmp/x"),
+            enable_orion=True,
+            embeddings_path=Path("/tmp/emb.bin"),
+        )
+    adapter._persistent_worker = worker
+    adapter.generate_frame(**_kwargs())
+    telemetry = adapter.last_telemetry()
+    assert telemetry.active_backend == HYBRID_ORION_DEPTH_BACKEND
+    assert telemetry.adapter_frame_id == 0
+    assert telemetry.attempt_outcome == "succeeded"
+    assert telemetry.transaction_outcome == "committed"
+    assert telemetry.receipt is native
+    assert worker.calls[0]["logical_frame_id"] == 0
+
+
+def test_persistent_failure_receipt_survives_successful_mlx_recovery():
+    mlx = FakeMlxAdapter()
+    runner = FakeRunner(mode="success")
+    native = _native_receipt(success=False)
+    worker = _FakePersistentWorker(native, fail=True)
+    with patch("voxtream.backends.orion.adapter.probe_capability", _probe_passing):
+        adapter = DepthAdapter(
+            mlx,
+            orion_runner=runner,
+            export_dir=Path("/tmp/x"),
+            enable_orion=True,
+            embeddings_path=Path("/tmp/emb.bin"),
+        )
+    adapter._persistent_worker = worker
+    adapter.generate_frame(**_kwargs())
+    telemetry = adapter.last_telemetry()
+    assert telemetry.active_backend == "mlx"
+    assert telemetry.attempt_outcome == "recovered"
+    assert telemetry.transaction_outcome == "recovered"
+    assert telemetry.receipt is native
+
+
+def test_recovery_is_not_marked_recovered_until_mlx_returns():
+    mlx = FakeMlxAdapter(fail_after_fallback=True)
+    runner = FakeRunner(mode="fail")
+    with patch("voxtream.backends.orion.adapter.probe_capability", _probe_passing):
+        adapter = DepthAdapter(
+            mlx, orion_runner=runner, export_dir=Path("/tmp/x"), enable_orion=True
+        )
+    with pytest.raises(RuntimeError, match="MLX recovery failure"):
+        adapter.generate_frame(**_kwargs())
+    telemetry = adapter.last_telemetry()
+    assert telemetry.attempt_outcome == "recovery-requested"
+    assert telemetry.transaction_outcome == "not-started"
+
+
+def test_telemetry_is_bound_to_each_frame_and_not_stale():
+    mlx = FakeMlxAdapter()
+    runner = FakeRunner(mode="fail")
+    with patch("voxtream.backends.orion.adapter.probe_capability", _probe_passing):
+        adapter = DepthAdapter(
+            mlx, orion_runner=runner, export_dir=Path("/tmp/x"), enable_orion=True
+        )
+    adapter.generate_frame(**_kwargs())
+    first = adapter.last_telemetry()
+    runner.mode = "success"
+    adapter.generate_frame(**_kwargs())
+    second = adapter.last_telemetry()
+    assert first.adapter_frame_id == 0
+    assert first.attempt_outcome == "recovered"
+    assert second.adapter_frame_id == 1
+    assert second.attempt_outcome == "succeeded"
+    assert second.fallback_reason is None
 
 
 # ---------------------------------------------------------------------------
@@ -612,6 +767,19 @@ def test_telemetry_keeps_orion_label_when_a_failure_is_recorded():
         failed_backend="orion", recovery_backend="mlx",
     )
     assert tel.active_backend == "mlx"  # untouched
+
+
+def test_telemetry_preserves_legacy_positional_fields_and_is_json_safe():
+    latency = MappingProxyType({"orion_eval": np.float64(1.25)})
+    tel = BackendTelemetry(
+        "orion", "mlx", "orion", "mlx", "native-failure", 2, latency
+    )
+    assert tel.failed_backend == "orion"
+    assert tel.recovery_backend == "mlx"
+    assert dict(tel.latency_ms) == {"orion_eval": np.float64(1.25)}
+    serialized = tel.to_dict()
+    assert serialized["latency_ms"] == {"orion_eval": 1.25}
+    assert isinstance(serialized["latency_ms"], dict)
 
 
 def test_telemetry_latency_is_a_defensive_copy():
