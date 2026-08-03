@@ -212,6 +212,12 @@ def create_packed_export(
     validate_aggregate_blob(blob_path, manifest.to_dict())
 
     # Record the packed export variant in the depth export manifest.
+    # Adding a field changes the manifest's content, so identity_sha256 must be
+    # recomputed exactly as export_depth_artifacts() does (SHA-256 of compact
+    # sorted JSON of the manifest minus identity_sha256). Otherwise
+    # validate_depth_export_manifest() fails with an identity hash mismatch.
+    from voxtream.backends.orion.export import _manifest_identity
+
     depth_manifest_path = output / "depth_export.manifest.json"
     depth_manifest = json.loads(depth_manifest_path.read_text())
     depth_manifest["seqpack_blob_export"] = {
@@ -225,6 +231,7 @@ def create_packed_export(
         "constants": "packed (block-diagonal mask + duplicated RoPE)",
         "weights": "production unchanged (per-token, seq-independent)",
     }
+    depth_manifest["identity_sha256"] = _manifest_identity(depth_manifest)
     depth_manifest_path.write_text(
         json.dumps(depth_manifest, indent=2, sort_keys=True) + "\n"
     )
