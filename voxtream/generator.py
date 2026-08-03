@@ -1,6 +1,8 @@
 import hashlib
+import json
 import logging
 import time
+from dataclasses import asdict, is_dataclass
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Generator, Iterator
@@ -92,6 +94,24 @@ class SpeechGenerator:
         self.compile = compile
         self.quantize = quantize
         self.quantize_bits = quantize_bits
+        self._orion_export_dir = (
+            Path(orion_export_dir).resolve() if orion_export_dir is not None else None
+        )
+        self._orion_seqpack_export_dir = (
+            Path(orion_seqpack_export_dir).resolve()
+            if orion_seqpack_export_dir is not None
+            else None
+        )
+        self._orion_embeddings_path = (
+            Path(orion_embeddings_path).resolve()
+            if orion_embeddings_path is not None
+            else None
+        )
+        self._orion_audio_head_path = (
+            Path(orion_audio_head_path).resolve()
+            if orion_audio_head_path is not None
+            else None
+        )
 
         if transformer_backend == "mlx":
             from voxtream.backends.mlx.adapter import MLXModelAdapter
@@ -250,6 +270,13 @@ class SpeechGenerator:
         self._prompt_cache_enabled = getattr(config, "cache_prompt", False)
 
 
+    @staticmethod
+    def _safe_trace_detail(value: object) -> str | None:
+        """Return a stable public diagnostic category without exception content."""
+        if value is None:
+            return None
+        return "diagnostic-redacted"
+
     def _record_execution_completion(self, collector, idx: int, frame) -> None:
         """Capture authoritative backend outcome immediately after model return."""
         from voxtream.execution_trace import (
@@ -286,12 +313,12 @@ class SpeechGenerator:
                     adapter_frame_id=idx,
                     requested_backend="orion",
                     actual_backend="mlx",
-                    attempt_count=1,
-                    attempted_backend="orion",
-                    attempt_outcome="recovered",
+                    attempt_count=0,
+                    attempted_backend=None,
+                    attempt_outcome="not-attempted",
                     error_code=reason,
-                    error_detail=detail,
-                    transaction_outcome="recovered",
+                    error_detail=self._safe_trace_detail(detail),
+                    transaction_outcome="not-started",
                     depth_tokens_sha256=depth_hash,
                     delayed_by_codec=idx < self.config.audio_delay_frames,
                     fallback_reason=reason,
@@ -321,6 +348,7 @@ class SpeechGenerator:
             if (
                 receipt is not None
                 and receipt.ok
+                and telemetry.attempt_outcome != "artifact-rejected"
                 and (
                     depth_hash != receipt.token_sha256
                     or depth_hash != receipt.tokens_bin_sha256
@@ -338,7 +366,7 @@ class SpeechGenerator:
                 attempted_backend=telemetry.attempted_backend,
                 attempt_outcome=telemetry.attempt_outcome,
                 error_code=telemetry.error_code,
-                error_detail=telemetry.error_detail,
+                error_detail=self._safe_trace_detail(telemetry.error_detail),
                 transaction_outcome=telemetry.transaction_outcome,
                 depth_tokens_sha256=depth_hash,
                 delayed_by_codec=idx < self.config.audio_delay_frames,
@@ -346,6 +374,103 @@ class SpeechGenerator:
                 receipt=receipt,
             )
         collector.record_completion(record)
+
+    def _build_reproducibility_metadata(
+        self, prompt_audio_path: Path, text: str | Generator[str, None, None]
+    ) -> dict[str, str] | None:
+        """Build redacted, content-addressed metadata for an Orion trace."""
+        from voxtream.backends.orion import ORION_ROOT
+        from voxtream.utils.provenance import git_is_dirty, git_revision, sha256_file
+
+        if self.requested_depth_backend != "orion":
+            return None
+
+        def digest_json(value: object) -> str:
+            encoded = json.dumps(
+                value, sort_keys=True, separators=(",", ":"), default=str
+            ).encode("utf-8")
+            return hashlib.sha256(encoded).hexdigest()
+
+        meta: dict[str, str] = {}
+        for key, path in (
+            ("prompt_audio_sha256", prompt_audio_path),
+            ("orion_embeddings_sha256", getattr(self, "_orion_embeddings_path", None)),
+            ("orion_audio_head_sha256", getattr(self, "_orion_audio_head_path", None)),
+        ):
+            if path is not None:
+                try:
+                    meta[key] = sha256_file(path)
+                except OSError:
+                    pass
+        if isinstance(text, str):
+            meta["request_text_sha256"] = hashlib.sha256(
+                text.encode("utf-8")
+            ).hexdigest()
+
+        export_dir = getattr(self, "_orion_seqpack_export_dir", None) or getattr(
+            self, "_orion_export_dir", None
+        )
+        if export_dir is not None:
+            try:
+                meta["depth_export_manifest_sha256"] = sha256_file(
+                    export_dir / "depth_export.manifest.json"
+                )
+            except OSError:
+                pass
+
+        model = self.model
+        anchor = getattr(model, "accepted_receipt_chain_head_sha256", None)
+        if isinstance(anchor, str):
+            meta["receipt_chain_anchor_sha256"] = anchor
+        warmup_sha = getattr(model, "warmup_receipt_sha256", None)
+        if isinstance(warmup_sha, str):
+            meta["warmup_receipt_sha256"] = warmup_sha
+
+        config = asdict(self.config) if is_dataclass(self.config) else vars(self.config)
+        # Exclude only credential-bearing fields by exact name. Broad substring
+        # matching would incorrectly remove model parameters like sil_token,
+        # eos_token, and bos_token that affect output.
+        _credential_fields = frozenset({
+            "hf_token", "api_key", "apikey", "secret", "password",
+            "credential", "authorization", "cookie", "private_key",
+        })
+        config = {
+            key: value
+            for key, value in config.items()
+            if key.lower() not in _credential_fields
+        }
+        meta["generator_config_sha256"] = digest_json(config)
+        if self.spk_rate_config is not None:
+            meta["speaking_rate_config_sha256"] = digest_json(self.spk_rate_config)
+        meta["effective_runtime_sha256"] = digest_json(
+            {
+                "compile": getattr(self, "compile", False),
+                "device": str(self.ctx.device),
+                "dtype": str(self.ctx.dtype),
+                "quantize": getattr(self, "quantize", 0),
+                "quantize_bits": getattr(self, "quantize_bits", 8),
+                "requested_depth_backend": self.requested_depth_backend,
+                "selected_depth_backend": self.depth_backend_selected,
+                "transformer_backend": self.transformer_backend,
+            }
+        )
+
+        voxtream_root = Path(__file__).resolve().parents[1]
+        revision = git_revision(voxtream_root)
+        if revision is not None:
+            meta["voxtream_revision"] = revision
+        if git_is_dirty(voxtream_root):
+            meta["voxtream_dirty"] = "true"
+        revision = git_revision(ORION_ROOT)
+        if revision is not None:
+            meta["orion_revision"] = revision
+        if git_is_dirty(ORION_ROOT):
+            meta["orion_dirty"] = "true"
+        try:
+            meta["orion_binary_sha256"] = sha256_file(ORION_ROOT / "orion")
+        except OSError:
+            pass
+        return meta
 
     def _warn_unquantized_mlx(self, transformer_backend: str, quantize: int) -> None:
         """Warn when MLX runs without the benchmarked INT4 group-32 config.
@@ -415,11 +540,14 @@ class SpeechGenerator:
             raise
         except BaseException as exc:
             if execution_trace is not None:
-                execution_trace.finalize(
-                    "exception",
-                    error_type=type(exc).__name__,
-                    error_detail=str(exc),
-                )
+                try:
+                    execution_trace.finalize(
+                        "exception",
+                        error_type=type(exc).__name__,
+                        error_detail="diagnostic-redacted",
+                    )
+                except RuntimeError:
+                    pass
             raise
         else:
             if execution_trace is not None:
@@ -472,7 +600,9 @@ class SpeechGenerator:
                         capability.failed_gate if capability is not None else None
                     ),
                     capability_detail=(
-                        capability.detail if capability is not None else None
+                        self._safe_trace_detail(capability.detail)
+                        if capability is not None
+                        else None
                     ),
                     capability_checked_gates=(
                         capability.checked_gates if capability is not None else ()
@@ -482,6 +612,9 @@ class SpeechGenerator:
                     ),
                 ),
                 audio_delay_frames=self.config.audio_delay_frames,
+                reproducibility=self._build_reproducibility_metadata(
+                    prompt_audio_path, text
+                ),
             )
 
         # Profiler helpers (zero-overhead when profiler is None)

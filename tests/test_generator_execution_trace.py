@@ -209,10 +209,11 @@ def test_selection_time_orion_unavailable_records_per_frame_recovery():
         )
     trace = collector.snapshot()
     assert all(frame.requested_backend == "orion" for frame in trace.frame_completions)
-    assert all(frame.attempted_backend == "orion" for frame in trace.frame_completions)
+    assert all(frame.attempt_count == 0 for frame in trace.frame_completions)
+    assert all(frame.attempted_backend is None for frame in trace.frame_completions)
     assert all(frame.actual_backend == "mlx" for frame in trace.frame_completions)
-    assert all(frame.attempt_outcome == "recovered" for frame in trace.frame_completions)
-    assert all(frame.transaction_outcome == "recovered" for frame in trace.frame_completions)
+    assert all(frame.attempt_outcome == "not-attempted" for frame in trace.frame_completions)
+    assert all(frame.transaction_outcome == "not-started" for frame in trace.frame_completions)
     assert all(
         frame.fallback_reason == "capability-probe-failed:orion_binary"
         for frame in trace.frame_completions

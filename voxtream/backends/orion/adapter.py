@@ -48,7 +48,11 @@ import numpy as np
 
 from voxtream.backends.orion.capability import probe_capability
 from voxtream.backends.orion.errors import OrionError
-from voxtream.backends.orion.persistent_worker import PersistentWorkerError
+from voxtream.backends.orion.persistent_worker import (
+    PersistentWorkerError,
+    PersistentWorkerOutputError,
+    ZERO_RECEIPT_SHA256,
+)
 from voxtream.backends.orion.ledger import CompileLedger
 from voxtream.backends.orion.runner import (
     HIDDEN_SHAPE,
@@ -277,15 +281,36 @@ class DepthAdapter:
         try:
             worker = self._get_persistent_worker()
             zeros = np.zeros(HIDDEN_SHAPE, dtype=np.float16)
-            worker.eval_depth_frame(
+            receipt = worker.eval_depth_frame(
                 hidden_cond=zeros,
                 hidden_uncond=zeros,
                 c0_token=0,
                 cfg_gamma=self._cfg_gamma,
             )
+            # Retain the warmup receipt hash so the generator can anchor the
+            # first user frame's chain predecessor for offline verification.
+            self._warmup_receipt_sha256 = getattr(
+                receipt, "receipt_sha256", None
+            )
+            self._warmup_previous_receipt_sha256 = getattr(
+                receipt, "previous_receipt_sha256", None
+            )
             return True
         except Exception:
+            self._warmup_receipt_sha256 = None
+            self._warmup_previous_receipt_sha256 = None
             return False
+
+    @property
+    def accepted_receipt_chain_head_sha256(self) -> str:
+        worker = self._persistent_worker
+        if worker is None:
+            return ZERO_RECEIPT_SHA256
+        return worker.accepted_receipt_chain_head_sha256
+
+    @property
+    def warmup_receipt_sha256(self) -> str | None:
+        return getattr(self, "_warmup_receipt_sha256", None)
 
     def generate_frame(self, **kwargs: Any):
         if not self.orion_enabled:
@@ -306,18 +331,14 @@ class DepthAdapter:
                 fallback_reason=reason,
                 compile_count=0,
                 adapter_frame_id=frame_id,
-                attempt_count=0 if reason is None else 1,
-                attempted_backend="orion" if reason is not None else "mlx",
-                attempt_outcome="recovery-requested" if reason is not None else "succeeded",
+                attempt_count=0,
+                attempted_backend=None if reason is not None else "mlx",
+                attempt_outcome="not-attempted" if reason is not None else "succeeded",
                 error_code=reason,
                 transaction_outcome="not-started" if reason is not None else "not-applicable",
             )
             self._mlx._last_depth_override_telemetry = pending
             result = self._mlx.generate_frame(**kwargs)
-            if reason is not None:
-                self._mlx._last_depth_override_telemetry = replace(
-                    pending, attempt_outcome="recovered", transaction_outcome="recovered"
-                )
             return result
 
         self._mlx._last_depth_override_telemetry = None
@@ -326,8 +347,11 @@ class DepthAdapter:
         )
         telemetry = self.last_telemetry()
         if telemetry is not None and telemetry.attempt_outcome == "recovery-requested":
+            # A receipted failure proves native evaluation happened; without a
+            # receipt it is unreceipted recovery (timeout/transport/protocol).
+            final_outcome = "recovered" if telemetry.receipt is not None else "unreceipted-recovery"
             self._mlx._last_depth_override_telemetry = replace(
-                telemetry, attempt_outcome="recovered", transaction_outcome="recovered"
+                telemetry, attempt_outcome=final_outcome, transaction_outcome="recovered"
             )
         return result
 
@@ -403,6 +427,18 @@ class DepthAdapter:
                     if isinstance(exc, PersistentWorkerError):
                         error_code = self._persistent_error_code(exc)
                         error_detail = str(exc)
+                        if (
+                            exc.receipt is not None
+                            and exc.receipt.ok
+                            and isinstance(exc, PersistentWorkerOutputError)
+                        ):
+                            return self._artifact_rejection_signal(
+                                pre_frame,
+                                reason=error_detail,
+                                error_code=error_code,
+                                orion_ms=orion_ms,
+                                receipt=exc.receipt,
+                            )
                     else:
                         error_code = OrionError.ERR_EVAL_FAILED.name
                         error_detail = f"persistent-worker-failed:{type(exc).__name__}"
@@ -437,6 +473,14 @@ class DepthAdapter:
                 assert committed.committed is True
             except Exception:
                 txn.rollback()
+                if receipt is not None and receipt.ok:
+                    return self._artifact_rejection_signal(
+                        pre_frame,
+                        reason="orion-commit-failed",
+                        error_code=OrionError.ERR_EVAL_FAILED.name,
+                        orion_ms=orion_ms,
+                        receipt=receipt,
+                    )
                 return self._fallback_signal(
                     pre_frame,
                     reason="orion-commit-failed",
@@ -458,21 +502,40 @@ class DepthAdapter:
                 tokens_mx = np.array(tokens, dtype=np.int32)[None, :]
             latency = {"orion_eval": orion_ms}
             latency.update(result.timing_ms)
+            # The legacy one-shot runner has no protocol-v2 receipt and cannot
+            # prove complete selector invocation. Only the persistent
+            # depth-serve path may claim hybrid Orion placement; a successful
+            # one-shot result is honest unreceipted diagnostic evidence that
+            # still serves the frame's tokens.
+            active_backend = (
+                HYBRID_ORION_DEPTH_BACKEND
+                if receipt is not None
+                else MLX_FALLBACK_BACKEND
+            )
+            attempt_outcome = (
+                "succeeded" if receipt is not None else "unreceipted-recovery"
+            )
+            transaction_outcome = (
+                "committed" if receipt is not None else "recovered"
+            )
             return DepthOverrideResult(
                 tokens_mx,
                 BackendTelemetry(
                     requested_backend="orion",
-                    active_backend=HYBRID_ORION_DEPTH_BACKEND,
-                    failed_backend=None,
-                    recovery_backend=None,
-                    fallback_reason=None,
+                    active_backend=active_backend,
+                    failed_backend=None if receipt is not None else "orion",
+                    recovery_backend=None if receipt is not None else "mlx",
+                    fallback_reason=(
+                        None if receipt is not None
+                        else "legacy-runner-no-receipt"
+                    ),
                     compile_count=result.compile_count,
                     latency_ms=latency,
                     adapter_frame_id=adapter_frame_id,
                     attempt_count=1,
                     attempted_backend="orion",
-                    attempt_outcome="succeeded",
-                    transaction_outcome="committed",
+                    attempt_outcome=attempt_outcome,
+                    transaction_outcome=transaction_outcome,
                     receipt=receipt,
                 ),
             )
@@ -485,6 +548,37 @@ class DepthAdapter:
         if exc.receipt is not None and exc.receipt.error:
             return exc.receipt.error
         return type(exc).__name__
+
+    def _artifact_rejection_signal(
+        self,
+        pre_frame: DepthFrameState,
+        *,
+        reason: str,
+        error_code: str,
+        orion_ms: float | None,
+        receipt: "OrionFrameReceipt",
+    ) -> DepthOverrideResult:
+        latency = {"orion_eval": orion_ms} if orion_ms is not None else {}
+        return DepthOverrideResult(
+            depth_tokens=None,
+            telemetry=BackendTelemetry(
+                requested_backend="orion",
+                active_backend=MLX_FALLBACK_BACKEND,
+                failed_backend="orion",
+                recovery_backend="mlx",
+                fallback_reason=reason,
+                compile_count=0,
+                latency_ms=latency,
+                adapter_frame_id=pre_frame.frame_index,
+                attempt_count=1,
+                attempted_backend="orion",
+                attempt_outcome="artifact-rejected",
+                error_code=error_code,
+                error_detail=reason,
+                transaction_outcome="rejected",
+                receipt=receipt,
+            ),
+        )
 
     def _fallback_signal(
         self,
@@ -500,6 +594,10 @@ class DepthAdapter:
         latency: dict[str, float] = {}
         if orion_ms is not None:
             latency["orion_eval"] = orion_ms
+        # A validated native failure receipt proves the worker accepted and
+        # evaluated the request. Without one (timeout, transport, protocol
+        # rejection) the frame is unreceipted recovery, not a proven native
+        # failure.
         return DepthOverrideResult(
             depth_tokens=None,
             telemetry=BackendTelemetry(

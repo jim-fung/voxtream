@@ -37,7 +37,8 @@ DEPTH_SERVE_PROTOCOL_VERSION = 2
 RECEIPT_SCHEMA = "voxtream.orion.depth-operational-receipt/2"
 ZERO_RECEIPT_SHA256 = "0" * 64
 _MAX_SAFE_JSON_INTEGER = 9_007_199_254_740_991
-_TOKEN_VOCAB_SIZE = 2050
+TOKEN_VOCAB_SIZE = 2050
+_TOKEN_VOCAB_SIZE = TOKEN_VOCAB_SIZE
 _PROGRAM_NAMES = ("layer0", "layer1", "layer2", "layer3", "final_norm")
 _COUNTER_NAMES = ("expected", "actual", "successful", "failed")
 
@@ -489,9 +490,12 @@ class PersistentOrionWorker:
                 raise PersistentWorkerError(
                     f"worker is poisoned: {self._poisoned_reason}"
                 )
+            if self._closed:
+                raise PersistentWorkerError(
+                    "worker is single-use after close; construct a new worker"
+                )
             if self._proc is not None:
                 return self
-            self._closed = False
             self._output_dir = Path(tempfile.mkdtemp(prefix="orion-depth-out-"))
             self._launch_challenge = secrets.token_hex(32)
             command = [
@@ -581,6 +585,12 @@ class PersistentOrionWorker:
     @property
     def readiness_receipt(self) -> OrionReadinessReceipt | None:
         return self._readiness_receipt
+
+    @property
+    def accepted_receipt_chain_head_sha256(self) -> str:
+        """Return the accepted receipt digest preceding the next request."""
+        with self._lock:
+            return self._last_receipt_sha256
 
     @property
     def stream_session_id(self) -> str:
@@ -1009,7 +1019,13 @@ class PersistentOrionWorker:
             )
 
         digest = _require_sha(value["receipt_sha256"], "receipt_sha256")
-        if digest != receipt_sha256(value):
+        try:
+            computed = receipt_sha256(value)
+        except (ValueError, TypeError, KeyError, struct.error, OverflowError) as exc:
+            raise PersistentWorkerProtocolError(
+                f"receipt digest could not be recomputed: {exc}"
+            ) from exc
+        if digest != computed:
             raise PersistentWorkerProtocolError("receipt digest mismatch")
         if digest in self._seen_receipts:
             raise PersistentWorkerProtocolError("replayed receipt")

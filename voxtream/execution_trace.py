@@ -17,13 +17,23 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from voxtream.backends.orion.persistent_worker import TOKEN_VOCAB_SIZE
+
 EXECUTION_TRACE_SCHEMA_ID = "voxtream.orion.execution-trace/1.0"
-EXECUTION_TRACE_SCHEMA_VERSION = "1.0"
+EXECUTION_TRACE_SCHEMA_VERSION = "1.1"
 _REQUEST_STATUSES = frozenset({"in-progress", "completed", "early-close", "exception"})
 _TRANSACTION_OUTCOMES = frozenset(
-    {"not-applicable", "not-started", "committed", "recovered"}
+    {"not-applicable", "not-started", "committed", "recovered", "rejected"}
 )
-_ATTEMPT_OUTCOMES = frozenset({"succeeded", "recovered"})
+_ATTEMPT_OUTCOMES = frozenset(
+    {
+        "succeeded",
+        "recovered",
+        "unreceipted-recovery",
+        "not-attempted",
+        "artifact-rejected",
+    }
+)
 
 # Closed backend vocabulary: ``orion`` is only a requested/attempted backend;
 # successful frame placement is explicitly the hybrid label.
@@ -33,6 +43,63 @@ _TRANSFORMER_BACKENDS = frozenset({"mlx", "torch"})
 _ACTUAL_BACKENDS = frozenset({"orion-depth-mlx-phone-temporal", "mlx", "torch"})
 _ATTEMPTED_BACKENDS = frozenset({"orion", "mlx", "torch"})
 _HYBRID_ORION_BACKEND = "orion-depth-mlx-phone-temporal"
+
+# Fields stripped from receipts in the public projection. They are retained
+# internally for normative receipt digest verification but are inappropriate for
+# external evidence sharing: ``challenge_nonce`` is protocol replay material,
+# ``tokens`` is raw depth audio-code content, and the session/request
+# identifiers are correlatable per-process/per-request handles.
+_PUBLIC_RECEIPT_REDACTED_FIELDS = frozenset(
+    {
+        "challenge_nonce",
+        "tokens",
+        "worker_session_id",
+        "stream_session_id",
+        "request_id",
+    }
+)
+
+# Closed vocabulary of receipt ``error`` strings (protocol-v2 worker codes).
+# Anything outside this set in the public projection is replaced with
+# ``"unknown"`` so free-form internal diagnostics are never leaked. These mirror
+# the worker-side ``_ERROR_MAP`` keys in
+# ``voxtream.backends.orion.persistent_worker`` (success receipts carry
+# ``error=None`` and are unaffected).
+_PUBLIC_RECEIPT_ERROR_VOCABULARY = frozenset(
+    {
+        "request-too-large",
+        "unterminated-request",
+        "empty-request",
+        "invalid-json-object",
+        "unsupported-protocol-version",
+        "invalid-command",
+        "invalid-request-schema",
+        "invalid-hidden-input-method",
+        "invalid-stream-session-id",
+        "invalid-logical-frame-id",
+        "invalid-request-id",
+        "invalid-request-sequence",
+        "invalid-challenge-nonce",
+        "invalid-c0",
+        "invalid-gamma",
+        "program-set-digest-mismatch",
+        "invalid-output-dir",
+        "invalid-input-dir",
+        "invalid-hidden-tensor-files",
+        "invalid-hidden-tensor-base64",
+        "hidden-cond-sha256-mismatch",
+        "hidden-uncond-sha256-mismatch",
+        "semantic-request-sha256-mismatch",
+        "private-evaluation-failed",
+        "evaluation-preparation-failed",
+        "host-rmsnorm-failed",
+        "private-invocation-proof-incomplete",
+        "compile-count-changed",
+        "output-write-failed",
+        "response-encode-failed",
+        "request-handler-failed",
+    }
+)
 
 
 def canonical_json(value: Mapping[str, Any]) -> str:
@@ -235,6 +302,33 @@ class ExecutionTrace:
     def to_canonical_json(self) -> str:
         return canonical_json(self.to_dict())
 
+    def to_public_dict(self) -> dict[str, Any]:
+        """Return a sanitized deep copy for public/external evidence sharing.
+
+        Receipts are stripped of protocol replay material (``challenge_nonce``),
+        raw depth content (``tokens``), and correlatable identifiers
+        (``worker_session_id``, ``stream_session_id``, ``request_id``). Chain
+        verification digests, selector-proof counts, operational timing, and
+        content hashes are preserved. Receipt ``error`` strings outside the
+        closed worker vocabulary are replaced with ``"unknown"``.
+
+        The internal trace is not mutated: ``to_dict`` produces fresh dicts and
+        each receipt is copied before any field is removed.
+        """
+        data = self.to_dict()
+        for completion in data.get("frame_completions", ()):
+            receipt = completion.get("receipt")
+            if not isinstance(receipt, dict):
+                continue
+            redacted = dict(receipt)
+            for name in _PUBLIC_RECEIPT_REDACTED_FIELDS:
+                redacted.pop(name, None)
+            error = redacted.get("error")
+            if error is not None and error not in _PUBLIC_RECEIPT_ERROR_VOCABULARY:
+                redacted["error"] = "unknown"
+            completion["receipt"] = redacted
+        return data
+
 
 @dataclass(frozen=True)
 class ExecutionTraceValidation:
@@ -357,9 +451,16 @@ class ExecutionTraceCollector:
 
 
 def validate_execution_trace(
-    value: ExecutionTrace | Mapping[str, Any],
+    value: ExecutionTrace | Mapping[str, Any], *, public: bool = False
 ) -> ExecutionTraceValidation:
-    """Validate strictly; unknown fields and unknown enum values never pass."""
+    """Validate strictly; unknown fields and unknown enum values never pass.
+
+    When ``public`` is true, the value is additionally validated as a sanitized
+    public projection: receipts must not carry ``challenge_nonce``, ``tokens``,
+    ``worker_session_id``, ``stream_session_id``, or ``request_id``, since those
+    are stripped by :meth:`ExecutionTrace.to_public_dict` before evidence is
+    shared externally.
+    """
     data = value.to_dict() if isinstance(value, ExecutionTrace) else value
     problems: list[str] = []
     if not isinstance(data, Mapping):
@@ -383,10 +484,11 @@ def validate_execution_trace(
     )
     if data.get("schema_id") != EXECUTION_TRACE_SCHEMA_ID:
         problems.append("schema_id is not voxtream.orion.execution-trace/1.0")
-    if data.get("schema_version") != EXECUTION_TRACE_SCHEMA_VERSION:
-        problems.append("schema_version is not 1.0")
+    schema_version = data.get("schema_version")
+    if schema_version != EXECUTION_TRACE_SCHEMA_VERSION:
+        problems.append("schema_version is not 1.1")
     status = data.get("request_status")
-    if status not in _REQUEST_STATUSES:
+    if not isinstance(status, str) or status not in _REQUEST_STATUSES:
         problems.append("request_status is unknown")
     if not _is_nonnegative_int(data.get("audio_delay_frames")):
         problems.append("audio_delay_frames must be a non-negative integer")
@@ -411,7 +513,7 @@ def validate_execution_trace(
             ("selected_backend", _SELECTED_BACKENDS),
             ("transformer_backend", _TRANSFORMER_BACKENDS),
         ):
-            if capability.get(name) not in vocabulary:
+            if not isinstance(capability.get(name), str) or capability.get(name) not in vocabulary:
                 problems.append(f"capability.{name} is unknown")
         available = capability.get("capability_available")
         if available is not None and not isinstance(available, bool):
@@ -461,7 +563,9 @@ def validate_execution_trace(
     delay_for_validation = delay if _is_nonnegative_int(delay) else 0
     capability = data.get("capability") if isinstance(data.get("capability"), Mapping) else None
     for index, record in enumerate(completions):
-        _validate_completion(record, index, delay_for_validation, capability, problems)
+        _validate_completion(
+            record, index, delay_for_validation, capability, problems, public=public
+        )
 
     emissions = data.get("frame_emissions")
     if not isinstance(emissions, list):
@@ -494,7 +598,9 @@ def validate_execution_trace(
         if isinstance(completion, Mapping) and completion.get("delayed_by_codec") is not False:
             problems.append(f"{path}.model_frame_index must reference a non-delayed completion")
 
-    _validate_receipt_chain(completions, reproducibility, problems)
+    _validate_receipt_chain(
+        completions, reproducibility, problems
+    )
 
     error_type = data.get("terminal_error_type")
     error_detail = data.get("terminal_error_detail")
@@ -515,9 +621,24 @@ def validate_execution_trace(
     return ExecutionTraceValidation(tuple(problems))
 
 
+def validate_public_trace(
+    value: ExecutionTrace | Mapping[str, Any],
+) -> ExecutionTraceValidation:
+    """Validate a sanitized public evidence projection.
+
+    Equivalent to ``validate_execution_trace(value, public=True)``: every
+    normative invariant is checked and, additionally, each receipt must not
+    carry ``challenge_nonce``, ``tokens``, ``worker_session_id``,
+    ``stream_session_id``, or ``request_id``. Use this to verify an artifact
+    produced by :meth:`ExecutionTrace.to_public_dict` before sharing it.
+    """
+    return validate_execution_trace(value, public=True)
+
+
 def _validate_completion(
     value: Any, index: int, audio_delay_frames: int,
-    capability: Mapping[str, Any] | None, problems: list[str]
+    capability: Mapping[str, Any] | None, problems: list[str], *,
+    public: bool = False,
 ) -> None:
     path = f"frame_completions[{index}]"
     keys = {
@@ -546,18 +667,20 @@ def _validate_completion(
         value.get("adapter_frame_id")
     ):
         problems.append(f"{path}.adapter_frame_id must be null or non-negative integer")
-    if value.get("requested_backend") not in _REQUESTED_BACKENDS:
+    if not isinstance(value.get("requested_backend"), str) or value.get("requested_backend") not in _REQUESTED_BACKENDS:
         problems.append(f"{path}.requested_backend is unknown")
-    if value.get("actual_backend") not in _ACTUAL_BACKENDS:
+    if not isinstance(value.get("actual_backend"), str) or value.get("actual_backend") not in _ACTUAL_BACKENDS:
         problems.append(f"{path}.actual_backend is unknown")
     attempted = value.get("attempted_backend")
-    if attempted is not None and attempted not in _ATTEMPTED_BACKENDS:
+    if attempted is not None and (
+        not isinstance(attempted, str) or attempted not in _ATTEMPTED_BACKENDS
+    ):
         problems.append(f"{path}.attempted_backend is unknown")
     if not _is_nonnegative_int(value.get("attempt_count")):
         problems.append(f"{path}.attempt_count must be non-negative integer")
-    if value.get("attempt_outcome") not in _ATTEMPT_OUTCOMES:
+    if not isinstance(value.get("attempt_outcome"), str) or value.get("attempt_outcome") not in _ATTEMPT_OUTCOMES:
         problems.append(f"{path}.attempt_outcome is unknown")
-    if value.get("transaction_outcome") not in _TRANSACTION_OUTCOMES:
+    if not isinstance(value.get("transaction_outcome"), str) or value.get("transaction_outcome") not in _TRANSACTION_OUTCOMES:
         problems.append(f"{path}.transaction_outcome is unknown")
     for name in ("error_code", "error_detail", "fallback_reason"):
         if value.get(name) is not None and not _is_nonempty_string(value.get(name)):
@@ -579,9 +702,14 @@ def _validate_completion(
         for name in ("error_code", "error_detail", "fallback_reason")
     )
     if receipt is not None:
-        _validate_receipt(receipt, f"{path}.receipt", problems)
+        _validate_receipt(receipt, f"{path}.receipt", problems, public=public)
 
     if actual == _HYBRID_ORION_BACKEND:
+        if outcome == "artifact-rejected":
+            problems.append(
+                f"{path}.artifact rejection cannot claim Orion-served placement"
+            )
+            return
         if requested != "orion" or attempted != "orion":
             problems.append(f"{path}.Orion success requires requested and attempted Orion")
         if value.get("attempt_count") != 1:
@@ -597,8 +725,73 @@ def _validate_completion(
                 problems.append(f"{path}.depth token hash does not match receipt")
             if receipt.get("tokens_bin_sha256") != value.get("depth_tokens_sha256"):
                 problems.append(f"{path}.depth token hash does not match tokens.bin")
+            if not _is_valid_uint64(receipt.get("logical_frame_id")):
+                problems.append(
+                    f"{path}.Orion success receipt must bind to an adapter frame"
+                )
+            elif value.get("adapter_frame_id") != receipt.get("logical_frame_id"):
+                problems.append(
+                    f"{path}.adapter_frame_id does not match receipt.logical_frame_id"
+                )
         if has_error_metadata:
             problems.append(f"{path}.Orion success cannot record fallback/error")
+        return
+
+    fallback_reason = value.get("fallback_reason")
+    is_capability_fallback = (
+        actual == "mlx"
+        and requested == "orion"
+        and isinstance(fallback_reason, str)
+        and fallback_reason.startswith("capability-probe-failed:")
+    )
+    if is_capability_fallback:
+        # Selection-time refusal occurs before a worker request or transaction.
+        if value.get("attempt_count") != 0 or attempted is not None:
+            problems.append(f"{path}.capability fallback requires zero native attempts")
+        if outcome != "not-attempted" or transaction != "not-started":
+            problems.append(f"{path}.capability fallback requires not-attempted state")
+        if receipt is not None:
+            problems.append(f"{path}.capability fallback cannot carry a receipt")
+        if capability is not None:
+            if capability.get("capability_available") is not False:
+                problems.append(
+                    f"{path}.capability fallback requires capability_available false"
+                )
+            if capability.get("selected_backend") != "mlx":
+                problems.append(f"{path}.capability fallback requires selected_backend mlx")
+            failed_gate = capability.get("capability_failed_gate")
+            if not _is_nonempty_string(failed_gate):
+                problems.append(f"{path}.capability fallback requires capability_failed_gate")
+            elif f"capability-probe-failed:{failed_gate}" != fallback_reason:
+                problems.append(
+                    f"{path}.capability fallback reason does not match failed gate"
+                )
+        if value.get("error_code") != fallback_reason:
+            problems.append(f"{path}.capability fallback error_code must match reason")
+        return
+
+    artifact_rejected = (
+        actual == "mlx"
+        and requested == "orion"
+        and outcome == "artifact-rejected"
+    )
+    if artifact_rejected:
+        if attempted != "orion" or value.get("attempt_count") != 1:
+            problems.append(f"{path}.artifact rejection requires one Orion attempt")
+        if transaction != "rejected":
+            problems.append(f"{path}.artifact rejection requires rejected transaction")
+        if receipt is None or receipt.get("ok") is not True:
+            problems.append(f"{path}.artifact rejection requires a success receipt")
+        elif not _is_valid_uint64(receipt.get("logical_frame_id")):
+            problems.append(
+                f"{path}.artifact rejection receipt must bind to an adapter frame"
+            )
+        elif value.get("adapter_frame_id") != receipt.get("logical_frame_id"):
+            problems.append(
+                f"{path}.adapter_frame_id does not match receipt.logical_frame_id"
+            )
+        if not has_error_metadata:
+            problems.append(f"{path}.artifact rejection requires error metadata")
         return
 
     recovered_mlx = actual == "mlx" and (requested == "orion" or attempted == "orion")
@@ -607,40 +800,21 @@ def _validate_completion(
             problems.append(f"{path}.recovered mlx requires requested and attempted Orion")
         if value.get("attempt_count") != 1:
             problems.append(f"{path}.recovered mlx requires exactly one attempt")
-        if outcome != "recovered" or transaction != "recovered":
+        if outcome not in ("recovered", "unreceipted-recovery") or transaction != "recovered":
             problems.append(f"{path}.recovered mlx requires recovered state")
-        fallback_reason = value.get("fallback_reason")
-        is_capability_fallback = (
-            isinstance(fallback_reason, str)
-            and fallback_reason.startswith("capability-probe-failed:")
-        )
-        if is_capability_fallback:
-            # Selection-time Orion capability refusal never reaches the worker,
-            # so no native receipt is possible. Require error metadata instead.
-            # Cross-check against the trace's capability context to prevent a
-            # runtime failure from masquerading as a capability fallback.
-            if capability is not None:
-                cap_available = capability.get("capability_available")
-                if cap_available is not False:
-                    problems.append(
-                        f"{path}.capability fallback requires capability_available false"
-                    )
-                failed_gate = capability.get("capability_failed_gate")
-                if not _is_nonempty_string(failed_gate):
-                    problems.append(
-                        f"{path}.capability fallback requires capability_failed_gate"
-                    )
-                elif f"capability-probe-failed:{failed_gate}" != fallback_reason:
-                    problems.append(
-                        f"{path}.capability fallback reason does not match failed gate"
-                    )
-            if receipt is not None:
-                problems.append(f"{path}.capability fallback cannot carry a receipt")
+        if receipt is None:
+            # Unreceipted runtime recovery: a timeout, transport failure, or
+            # malformed response occurred before a valid chained receipt was
+            # accepted. This is honest operational evidence of MLX recovery but
+            # can never count as proven Orion execution or a proven native
+            # failure receipt.
+            if outcome != "unreceipted-recovery":
+                problems.append(
+                    f"{path}.unreceipted recovered mlx requires unreceipted-recovery outcome"
+                )
             for name in ("error_code", "fallback_reason"):
                 if not _is_nonempty_string(value.get(name)):
-                    problems.append(f"{path}.capability fallback requires {name}")
-        elif receipt is None:
-            problems.append(f"{path}.recovered mlx requires a failed Orion receipt")
+                    problems.append(f"{path}.unreceipted recovered mlx requires {name}")
         elif receipt.get("ok") is not False:
             problems.append(f"{path}.recovered mlx requires a failed receipt")
         else:
@@ -665,7 +839,9 @@ def _validate_completion(
             problems.append(f"{path}.pure {actual} cannot record fallback/error")
 
 
-def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
+def _validate_receipt(
+    value: Any, path: str, problems: list[str], *, public: bool = False
+) -> None:
     base_keys = {
         "protocol_version",
         "receipt_schema",
@@ -697,6 +873,11 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
         "output_placement",
         "receipt_sha256",
     }
+    if public:
+        # The sanitized projection removes these from each receipt; in public
+        # mode they are neither required nor permitted, and _validate_keys will
+        # flag any sensitive field that is still present as "unknown".
+        base_keys -= _PUBLIC_RECEIPT_REDACTED_FIELDS
     if not isinstance(value, Mapping):
         problems.append(f"{path} must be an object")
         return
@@ -706,31 +887,43 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
         if ok is True
         else {"error"} if ok is False else set()
     )
+    if public:
+        # ``tokens`` is stripped in public mode and must not appear on success.
+        keys.discard("tokens")
     _validate_keys(value, keys, path, problems)
     for name in (
-        "worker_session_id",
-        "stream_session_id",
-        "request_id",
         "receipt_schema",
         "output_placement",
     ):
         if not _is_nonempty_string(value.get(name)):
             problems.append(f"{path}.{name} must be a non-empty string")
+    if not public:
+        for name in (
+            "worker_session_id",
+            "stream_session_id",
+            "request_id",
+        ):
+            if not _is_nonempty_string(value.get(name)):
+                problems.append(f"{path}.{name} must be a non-empty string")
     for name in ("logical_frame_id", "request_sequence"):
-        if not _is_nonnegative_int(value.get(name)):
-            problems.append(f"{path}.{name} must be a non-negative integer")
-    worker_session_id = value.get("worker_session_id")
-    if isinstance(worker_session_id, str):
-        try:
-            parsed = uuid.UUID(worker_session_id)
-        except ValueError:
-            parsed = None
-        if parsed is None or str(parsed) != worker_session_id:
-            problems.append(f"{path}.worker_session_id must be a lowercase canonical UUID")
+        if not _is_valid_uint64(value.get(name)):
+            problems.append(
+                f"{path}.{name} must be an integer in [0, 2^64-1]"
+            )
+    if not public:
+        worker_session_id = value.get("worker_session_id")
+        if isinstance(worker_session_id, str):
+            try:
+                parsed = uuid.UUID(worker_session_id)
+            except ValueError:
+                parsed = None
+            if parsed is None or str(parsed) != worker_session_id:
+                problems.append(f"{path}.worker_session_id must be a lowercase canonical UUID")
     if value.get("error") is not None and not isinstance(value.get("error"), str):
         problems.append(f"{path}.error must be null or string")
+    if not public:
+        _validate_sha(value.get("challenge_nonce"), f"{path}.challenge_nonce", problems)
     for digest in (
-        "challenge_nonce",
         "hidden_cond_sha256",
         "hidden_uncond_sha256",
         "semantic_request_sha256",
@@ -742,18 +935,19 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
     if value.get("ok") is True:
         _validate_sha(value.get("token_sha256"), f"{path}.token_sha256", problems)
         _validate_sha(value.get("tokens_bin_sha256"), f"{path}.tokens_bin_sha256", problems)
-        _validate_tokens(value.get("tokens"), path, problems)
-        tokens = value.get("tokens")
-        if isinstance(tokens, list) and len(tokens) == 15 and all(
-            _is_nonnegative_int(token) and token < 2050 for token in tokens
-        ):
-            token_digest = hashlib.sha256(
-                b"".join(struct.pack("<i", token) for token in tokens)
-            ).hexdigest()
-            if value.get("token_sha256") != token_digest:
-                problems.append(f"{path}.token_sha256 does not match tokens")
-            if value.get("tokens_bin_sha256") != token_digest:
-                problems.append(f"{path}.tokens_bin_sha256 does not match tokens")
+        if not public:
+            _validate_tokens(value.get("tokens"), path, problems)
+            tokens = value.get("tokens")
+            if isinstance(tokens, list) and len(tokens) == 15 and all(
+                _is_nonnegative_int(token) and token < 2050 for token in tokens
+            ):
+                token_digest = hashlib.sha256(
+                    b"".join(struct.pack("<i", token) for token in tokens)
+                ).hexdigest()
+                if value.get("token_sha256") != token_digest:
+                    problems.append(f"{path}.token_sha256 does not match tokens")
+                if value.get("tokens_bin_sha256") != token_digest:
+                    problems.append(f"{path}.tokens_bin_sha256 does not match tokens")
         if value.get("error") is not None:
             problems.append(f"{path}.error must be null on success")
     elif value.get("ok") is False:
@@ -763,7 +957,7 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
             problems.append(f"{path}.token_sha256 must be null on failure")
         if value.get("tokens_bin_sha256") is not None:
             problems.append(f"{path}.tokens_bin_sha256 must be null on failure")
-        if value.get("tokens") is not None:
+        if not public and value.get("tokens") is not None:
             problems.append(f"{path}.tokens must be null on failure")
     else:
         problems.append(f"{path}.ok must be boolean")
@@ -787,8 +981,10 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
         "frame_end_monotonic_ns",
         "frame_duration_ns",
     ):
-        if not _is_nonnegative_int(value.get(name)):
-            problems.append(f"{path}.{name} must be non-negative integer")
+        if not _is_valid_uint64(value.get(name)):
+            problems.append(
+                f"{path}.{name} must be an integer in [0, 2^64-1]"
+            )
     expected = value.get("private_invocations_expected")
     if expected not in (60, 150):
         problems.append(f"{path}.private_invocations_expected must be 60 or 150")
@@ -823,10 +1019,12 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
                 valid_counts = False
                 continue
             _validate_keys(counts, {"expected", "actual", "successful", "failed"}, subpath, problems)
-            if any(not _is_nonnegative_int(counts.get(name)) for name in totals):
+            if any(not _is_valid_uint64(counts.get(name)) for name in totals):
                 for name in totals:
-                    if not _is_nonnegative_int(counts.get(name)):
-                        problems.append(f"{subpath}.{name} must be non-negative integer")
+                    if not _is_valid_uint64(counts.get(name)):
+                        problems.append(
+                            f"{subpath}.{name} must be an integer in [0, 2^64-1]"
+                        )
                 valid_counts = False
                 continue
             if counts["expected"] != expected_by_program[program]:
@@ -852,36 +1050,95 @@ def _validate_receipt(value: Any, path: str, problems: list[str]) -> None:
             problems.append(f"{path}.successful receipt must complete every private eval")
         if value.get("private_invocations_failed") != 0:
             problems.append(f"{path}.successful receipt must have zero failed private evals")
+        if _is_valid_uint64(value.get("compile_count_delta")) and value.get("compile_count_delta") != 0:
+            problems.append(f"{path}.successful receipt must have zero compile delta")
     if _receipt_digest_is_computable(value):
-        computed = _normative_receipt_sha256(value)
-        if value["receipt_sha256"] != computed:
-            problems.append(f"{path}.receipt_sha256 does not match normative receipt")
+        try:
+            computed = _normative_receipt_sha256(value)
+        except (ValueError, KeyError, TypeError, OverflowError, struct.error) as exc:
+            problems.append(f"{path}.receipt_sha256 could not be recomputed: {exc}")
+        else:
+            if value["receipt_sha256"] != computed:
+                problems.append(f"{path}.receipt_sha256 does not match normative receipt")
 
 
 def _validate_tokens(value: Any, path: str, problems: list[str]) -> None:
     if (
         not isinstance(value, list)
         or len(value) != 15
-        or any(not _is_nonnegative_int(token) or token >= 2050 for token in value)
+        or any(not _is_nonnegative_int(token) or token >= TOKEN_VOCAB_SIZE for token in value)
     ):
         problems.append(f"{path}.tokens must be an array of 15 values in [0, 2050)")
 
 
-def _receipt_digest_is_computable(receipt: Mapping[str, Any]) -> bool:
+_UINT64_MAX = (1 << 64) - 1
+_HEX_DIGEST_FIELDS = (
+    "challenge_nonce", "hidden_cond_sha256", "hidden_uncond_sha256",
+    "semantic_request_sha256", "program_set_digest", "previous_receipt_sha256",
+)
+_UINT_FIELDS = (
+    "logical_frame_id", "request_sequence", "private_invocations_expected",
+    "private_invocations_actual", "private_invocations_successful",
+    "private_invocations_failed", "compile_count_before", "compile_count_after",
+    "compile_count_delta", "frame_start_monotonic_ns", "frame_end_monotonic_ns",
+    "frame_duration_ns",
+)
+
+
+def _is_valid_sha256_hex(value: Any) -> bool:
     return (
-        receipt.get("ok") in (True, False)
-        and all(_is_nonnegative_int(receipt.get(name)) for name in (
-            "logical_frame_id", "request_sequence", "private_invocations_expected",
-            "private_invocations_actual", "private_invocations_successful",
-            "private_invocations_failed", "compile_count_before", "compile_count_after",
-            "compile_count_delta", "frame_start_monotonic_ns", "frame_end_monotonic_ns",
-            "frame_duration_ns"))
-        and all(isinstance(receipt.get(name), str) for name in (
-            "receipt_schema", "worker_session_id", "stream_session_id", "request_id",
-            "challenge_nonce", "hidden_cond_sha256", "hidden_uncond_sha256",
-            "semantic_request_sha256", "program_set_digest", "previous_receipt_sha256",
-            "output_placement", "receipt_sha256"))
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
     )
+
+
+def _is_valid_uint64(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= _UINT64_MAX
+    )
+
+
+def _receipt_digest_is_computable(receipt: Mapping[str, Any]) -> bool:
+    if receipt.get("ok") not in (True, False):
+        return False
+    if not isinstance(receipt.get("private_invocation_known"), bool):
+        return False
+    if not isinstance(receipt.get("native_fallback_used"), bool):
+        return False
+    if not all(isinstance(receipt.get(name), str) for name in (
+        "receipt_schema", "worker_session_id", "stream_session_id",
+        "request_id", "output_placement", "receipt_sha256",
+    )):
+        return False
+    if not all(_is_valid_uint64(receipt.get(name)) for name in _UINT_FIELDS):
+        return False
+    if not all(_is_valid_sha256_hex(receipt.get(name)) for name in _HEX_DIGEST_FIELDS):
+        return False
+    programs = receipt.get("private_invocations_by_program")
+    if not isinstance(programs, Mapping):
+        return False
+    for program in ("layer0", "layer1", "layer2", "layer3", "final_norm"):
+        counts = programs.get(program)
+        if not isinstance(counts, Mapping):
+            return False
+        for name in ("expected", "actual", "successful", "failed"):
+            if not _is_valid_uint64(counts.get(name)):
+                return False
+    if receipt["ok"] is True:
+        tokens = receipt.get("tokens")
+        if not isinstance(tokens, list) or len(tokens) != 15:
+            return False
+        if not all(_is_valid_uint64(t) for t in tokens):
+            return False
+        for name in ("token_sha256", "tokens_bin_sha256"):
+            if not _is_valid_sha256_hex(receipt.get(name)):
+                return False
+    elif not isinstance(receipt.get("error"), str):
+        return False
+    return True
 
 
 def _typed_name(name: str, type_byte: int) -> bytes:
@@ -956,23 +1213,29 @@ def _validate_receipt_chain(
             continue
         receipt = completion["receipt"]
         if previous is None:
-            if isinstance(reproducibility, Mapping) and (
-                receipt.get("previous_receipt_sha256")
-                != reproducibility.get("warmup_receipt_sha256")
-            ):
+            anchor = (
+                reproducibility.get("receipt_chain_anchor_sha256")
+                if isinstance(reproducibility, Mapping)
+                else None
+            )
+            if not _is_valid_sha256_hex(anchor):
                 problems.append(
-                    f"frame_completions[{index}].receipt.previous_receipt_sha256 breaks warmup chain"
+                    "receipt-bearing trace requires receipt_chain_anchor_sha256"
+                )
+            elif receipt.get("previous_receipt_sha256") != anchor:
+                problems.append(
+                    f"frame_completions[{index}].receipt.previous_receipt_sha256 breaks receipt-chain anchor"
                 )
         else:
             if receipt.get("previous_receipt_sha256") != previous.get("receipt_sha256"):
                 problems.append(f"frame_completions[{index}].receipt.previous_receipt_sha256 breaks receipt chain")
-            for name in ("worker_session_id", "stream_session_id"):
+            for name in ("worker_session_id", "stream_session_id", "program_set_digest"):
                 if receipt.get(name) != previous.get(name):
                     problems.append(f"frame_completions[{index}].receipt.{name} breaks receipt identity")
             for name in ("logical_frame_id", "request_sequence"):
                 if (
-                    _is_nonnegative_int(receipt.get(name))
-                    and _is_nonnegative_int(previous.get(name))
+                    _is_valid_uint64(receipt.get(name))
+                    and _is_valid_uint64(previous.get(name))
                     and receipt[name] != previous[name] + 1
                 ):
                     problems.append(f"frame_completions[{index}].receipt.{name} is not contiguous")
@@ -980,15 +1243,43 @@ def _validate_receipt_chain(
 
 
 def _validate_reproducibility(value: Any, path: str, problems: list[str]) -> None:
-    allowed = {"model_sha256", "prompt_audio_sha256", "request_text_sha256", "warmup_receipt_sha256"}
+    # SHA-256 digest fields that must be 64-char lowercase hex.
+    _sha_fields = {
+        "prompt_audio_sha256", "request_text_sha256", "warmup_receipt_sha256",
+        "receipt_chain_anchor_sha256", "orion_binary_sha256",
+        "depth_export_manifest_sha256", "orion_embeddings_sha256",
+        "orion_audio_head_sha256", "generator_config_sha256",
+        "speaking_rate_config_sha256", "effective_runtime_sha256",
+    }
+    # Free-form string fields that only need to be non-empty strings.
+    _str_fields = {
+        "voxtream_revision", "orion_revision",
+    }
+    # Boolean-flag string fields.
+    _flag_fields = {
+        "voxtream_dirty", "orion_dirty",
+    }
+    allowed = _sha_fields | _str_fields | _flag_fields
     if not isinstance(value, Mapping):
         problems.append(f"{path} must be an object")
         return
-    _validate_keys(value, allowed, path, problems)
+    # Reproducibility is optional and partial; only reject unknown keys, do
+    # not require every possible field.
+    unknown = set(value) - allowed
+    for name in sorted(unknown):
+        problems.append(f"{path}.{name} is unknown")
     if not value:
         problems.append(f"{path} must not be empty")
-    for name, digest in value.items():
-        _validate_sha(digest, f"{path}.{name}", problems)
+    for name in value:
+        val = value[name]
+        if name in _sha_fields:
+            _validate_sha(val, f"{path}.{name}", problems)
+        elif name in _str_fields:
+            if not _is_nonempty_string(val):
+                problems.append(f"{path}.{name} must be a non-empty string")
+        elif name in _flag_fields:
+            if val != "true":
+                problems.append(f"{path}.{name} must be the literal string 'true'")
 
 
 def _capability_to_dict(value: ExecutionCapabilityContext) -> dict[str, Any]:
@@ -1119,4 +1410,5 @@ __all__ = [
     "ExecutionTraceValidation",
     "canonical_json",
     "validate_execution_trace",
+    "validate_public_trace",
 ]

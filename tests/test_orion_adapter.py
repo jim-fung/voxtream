@@ -47,6 +47,7 @@ from voxtream.backends.orion.persistent_worker import (
     OrionFrameReceipt,
     OrionProgramEvalCounts,
     PersistentWorkerEvalError,
+    PersistentWorkerOutputError,
 )
 from voxtream.backends.orion.runner import (
     HIDDEN_SHAPE,
@@ -374,6 +375,20 @@ class _FakePersistentWorker:
         return self.receipt
 
 
+class _FakeOutputErrorWorker:
+    """Worker that raises PersistentWorkerOutputError with a success receipt."""
+
+    def __init__(self, receipt: OrionFrameReceipt) -> None:
+        self.receipt = receipt
+        self.calls = []
+
+    def eval_depth_frame(self, **kwargs):
+        self.calls.append(kwargs)
+        raise PersistentWorkerOutputError(
+            "tokens.bin mismatch", receipt=self.receipt
+        )
+
+
 # ---------------------------------------------------------------------------
 # Tests: passthrough / disabled
 # ---------------------------------------------------------------------------
@@ -453,7 +468,7 @@ def test_probe_failure_falls_back_to_mlx():
 
 
 def test_successful_orion_eval_reports_hybrid_backend():
-    """ORX-502 success: active_backend is the honest hybrid label, not 'orion'."""
+    """Legacy one-shot runner success is unreceipted recovery (no v2 receipt)."""
     mlx = FakeMlxAdapter()
     runner = FakeRunner(mode="success", compile_count=3)
     with patch("voxtream.backends.orion.adapter.probe_capability", _probe_passing):
@@ -469,16 +484,18 @@ def test_successful_orion_eval_reports_hybrid_backend():
 
     tel = adapter.last_telemetry()
     assert tel.requested_backend == "orion"
-    # PRD §3.1 honesty: never bare "orion" for a hybrid frame.
-    assert tel.active_backend == HYBRID_ORION_DEPTH_BACKEND
-    assert tel.active_backend != "orion"
-    assert tel.failed_backend is None
-    assert tel.recovery_backend is None
-    assert tel.fallback_reason is None
+    # The legacy one-shot runner has no protocol-v2 receipt, so a successful
+    # result cannot claim hybrid Orion placement. It is honest unreceipted
+    # recovery: the frame is served, but native selector invocation is not
+    # proven.
+    assert tel.active_backend == MLX_FALLBACK_BACKEND
+    assert tel.attempt_outcome == "unreceipted-recovery"
+    assert tel.receipt is None
+    assert tel.fallback_reason == "legacy-runner-no-receipt"
     assert tel.compile_count == 3
     assert "orion_eval" in tel.latency_ms
     assert len(runner.calls) == 1
-    # The frame carries Orion's tokens (100..114 in codebooks 1..15).
+    # The frame still carries Orion's tokens (100..114 in codebooks 1..15).
     depth_tokens = frame[0, 1:]
     assert list(depth_tokens) == [100 + i for i in range(NUM_CODEBOOK_STEPS)]
 
@@ -543,6 +560,31 @@ def test_persistent_failure_receipt_survives_successful_mlx_recovery():
     assert telemetry.receipt is native
 
 
+def test_persistent_output_error_preserves_success_receipt_as_artifact_rejected():
+    """A success receipt whose tokens.bin is rejected is artifact-rejected."""
+    mlx = FakeMlxAdapter()
+    runner = FakeRunner(mode="success")
+    native = _native_receipt(success=True)
+    worker = _FakeOutputErrorWorker(native)
+    with patch("voxtream.backends.orion.adapter.probe_capability", _probe_passing):
+        adapter = DepthAdapter(
+            mlx,
+            orion_runner=runner,
+            export_dir=Path("/tmp/x"),
+            enable_orion=True,
+            embeddings_path=Path("/tmp/emb.bin"),
+        )
+    adapter._persistent_worker = worker
+    adapter.generate_frame(**_kwargs())
+    telemetry = adapter.last_telemetry()
+    assert telemetry.active_backend == MLX_FALLBACK_BACKEND
+    assert telemetry.attempt_outcome == "artifact-rejected"
+    assert telemetry.transaction_outcome == "rejected"
+    assert telemetry.receipt is native
+    assert telemetry.receipt.ok is True
+    assert telemetry.fallback_reason is not None
+
+
 def test_recovery_is_not_marked_recovered_until_mlx_returns():
     mlx = FakeMlxAdapter(fail_after_fallback=True)
     runner = FakeRunner(mode="fail")
@@ -570,10 +612,10 @@ def test_telemetry_is_bound_to_each_frame_and_not_stale():
     adapter.generate_frame(**_kwargs())
     second = adapter.last_telemetry()
     assert first.adapter_frame_id == 0
-    assert first.attempt_outcome == "recovered"
+    assert first.attempt_outcome in ("recovered", "unreceipted-recovery")
     assert second.adapter_frame_id == 1
-    assert second.attempt_outcome == "succeeded"
-    assert second.fallback_reason is None
+    assert second.attempt_outcome == "unreceipted-recovery"
+    assert second.fallback_reason == "legacy-runner-no-receipt"
 
 
 # ---------------------------------------------------------------------------

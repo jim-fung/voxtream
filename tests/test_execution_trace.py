@@ -1,4 +1,4 @@
-"""Schema, collector, and strict validation tests for execution trace v1.0."""
+"""Schema, collector, and strict validation tests for execution trace 1.1."""
 
 from __future__ import annotations
 
@@ -14,8 +14,10 @@ from voxtream.execution_trace import (
     ExecutionCapabilityContext,
     ExecutionFrameCompletion,
     ExecutionReceiptFields,
+    ExecutionTrace,
     ExecutionTraceCollector,
     validate_execution_trace,
+    validate_public_trace,
 )
 from voxtream.execution_trace import _normative_receipt_sha256, _receipt_to_dict
 
@@ -93,7 +95,11 @@ def _capability() -> ExecutionCapabilityContext:
 
 def _successful_trace_data() -> dict:
     collector = ExecutionTraceCollector()
-    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     collector.record_completion(
         ExecutionFrameCompletion(
             model_frame_index=0,
@@ -112,8 +118,16 @@ def _successful_trace_data() -> dict:
         )
     )
     return collector.finalize("completed").to_dict()
+
+
+def test_successful_trace_canonical_serialization_round_trip():
+    """Canonical JSON round-trip preserves schema, gates, placement, and validity."""
     collector = ExecutionTraceCollector()
-    collector.begin_request(_capability(), audio_delay_frames=1)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=1,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     collector.record_completion(
         ExecutionFrameCompletion(
             model_frame_index=0,
@@ -146,7 +160,11 @@ def _successful_trace_data() -> dict:
 
 def test_unknown_fields_and_unknown_enums_never_pass():
     collector = ExecutionTraceCollector()
-    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     trace = collector.finalize("completed").to_dict()
     trace["unknown"] = True
     trace["request_status"] = "future-status"
@@ -158,7 +176,11 @@ def test_unknown_fields_and_unknown_enums_never_pass():
 
 def test_success_receipt_requires_exact_actual_private_invocations():
     collector = ExecutionTraceCollector()
-    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     collector.record_completion(
         ExecutionFrameCompletion(
             model_frame_index=0,
@@ -187,7 +209,11 @@ def test_success_receipt_requires_exact_actual_private_invocations():
 
 def test_orion_success_requires_matching_token_digests_and_committed_transaction():
     collector = ExecutionTraceCollector()
-    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     collector.record_completion(
         ExecutionFrameCompletion(
             model_frame_index=0,
@@ -212,7 +238,11 @@ def test_orion_success_requires_matching_token_digests_and_committed_transaction
 
 def test_failure_receipt_is_preserved_on_recovered_mlx_frame():
     collector = ExecutionTraceCollector()
-    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     collector.record_completion(
         ExecutionFrameCompletion(
             model_frame_index=0,
@@ -291,7 +321,11 @@ def test_receipt_identity_output_and_arithmetic_are_validated():
         pass
     else:
         raise AssertionError("unstarted collector must not produce a trace")
-    collector.begin_request(_capability(), audio_delay_frames=0)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     assert collector.finalize("early-close").request_status == "early-close"
 
     failed = ExecutionTraceCollector()
@@ -358,7 +392,11 @@ def test_backend_vocabulary_and_nullable_capability_are_strict():
 
 def test_collector_rejects_delayed_and_duplicate_emissions():
     collector = ExecutionTraceCollector()
-    collector.begin_request(_capability(), audio_delay_frames=1)
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=1,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
     collector.record_completion(
         ExecutionFrameCompletion(
             model_frame_index=0, adapter_frame_id=0, requested_backend="orion",
@@ -396,3 +434,355 @@ def test_terminal_error_fields_are_strictly_nullable_and_typed():
     result = validate_execution_trace(data)
     assert not result.passed
     assert any("terminal_error_detail" in problem for problem in result.problems)
+
+
+# ---------------------------------------------------------------------------
+# Validator totality: malformed/hostile input must never raise.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"challenge_nonce": "not-hex"},
+        {"logical_frame_id": 2 ** 65},
+        {"private_invocations_by_program": None},
+        {"ok": None},
+        {"private_invocation_known": "true"},
+        {"receipt_sha256": "ZZ"},
+        {"tokens": None},
+    ],
+)
+def test_validator_never_raises_on_hostile_receipt(mutation):
+    data = _successful_trace_data()
+    receipt = data["frame_completions"][0]["receipt"]
+    if mutation:
+        receipt.update(mutation)
+    result = validate_execution_trace(data)
+    # Must return a validation result, never raise.
+    assert isinstance(result.problems, tuple)
+
+
+def test_validator_handles_missing_program_entry():
+    from copy import deepcopy
+    data = deepcopy(_successful_trace_data())
+    del data["frame_completions"][0]["receipt"]["private_invocations_by_program"]["layer3"]
+    result = validate_execution_trace(data)
+    assert not result.passed
+
+
+def test_unreceipted_runtime_recovery_is_valid():
+    """A timeout/transport failure without a receipt is honest MLX recovery."""
+    collector = ExecutionTraceCollector()
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="mlx",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="unreceipted-recovery",
+            error_code="ERR_EVAL_FAILED",
+            error_detail="worker timeout",
+            transaction_outcome="recovered",
+            depth_tokens_sha256="9" * 64,
+            delayed_by_codec=False,
+            fallback_reason="persistent-worker-failed:PersistentWorkerError",
+            receipt=None,
+        )
+    )
+    trace = collector.finalize("completed")
+    result = validate_execution_trace(trace)
+    assert result.passed, result.problems
+
+
+def test_capability_fallback_with_zero_attempts_is_valid():
+    """Selection-time refusal records no native attempt."""
+    collector = ExecutionTraceCollector()
+    collector.begin_request(
+        ExecutionCapabilityContext(
+            requested_backend="orion",
+            selected_backend="mlx",
+            transformer_backend="mlx",
+            capability_available=False,
+            capability_failed_gate="orion_binary",
+            capability_detail="not found",
+        ),
+        audio_delay_frames=0,
+    )
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=None,
+            requested_backend="orion",
+            actual_backend="mlx",
+            attempt_count=0,
+            attempted_backend=None,
+            attempt_outcome="not-attempted",
+            error_code="capability-probe-failed:orion_binary",
+            error_detail="not found",
+            transaction_outcome="not-started",
+            depth_tokens_sha256="9" * 64,
+            delayed_by_codec=False,
+            fallback_reason="capability-probe-failed:orion_binary",
+        )
+    )
+    trace = collector.finalize("completed")
+    assert validate_execution_trace(trace).passed
+
+
+def test_artifact_rejection_preserves_success_receipt_without_claiming_served_output():
+    data = _successful_trace_data()
+    frame = data["frame_completions"][0]
+    frame.update(
+        actual_backend="mlx",
+        attempt_outcome="artifact-rejected",
+        transaction_outcome="rejected",
+        error_code="output-write-failed",
+        error_detail="tokens artifact rejected",
+        fallback_reason="tokens artifact rejected",
+    )
+    assert validate_execution_trace(data).passed
+
+
+def test_reproducibility_accepts_new_metadata_fields():
+    data = _successful_trace_data()
+    data["reproducibility"] = {
+        "receipt_chain_anchor_sha256": "0" * 64,
+        "orion_binary_sha256": "c" * 64,
+        "voxtream_revision": "abc123",
+        "voxtream_dirty": "true",
+    }
+    assert validate_execution_trace(data).passed
+
+
+def test_successful_receipt_with_nonzero_compile_delta_is_rejected():
+    """Protocol v2 requires zero compile delta for successful frames."""
+    from copy import deepcopy
+    from voxtream.execution_trace import _normative_receipt_sha256
+    data = deepcopy(_successful_trace_data())
+    receipt = data["frame_completions"][0]["receipt"]
+    receipt["compile_count_before"] = 5
+    receipt["compile_count_after"] = 6
+    receipt["compile_count_delta"] = 1
+    receipt["receipt_sha256"] = _normative_receipt_sha256(receipt)
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("zero compile delta" in p for p in result.problems)
+
+
+def test_receipt_must_bind_to_completion_adapter_frame():
+    """A valid receipt cannot be transplanted onto a different adapter frame."""
+    from copy import deepcopy
+    from voxtream.execution_trace import _normative_receipt_sha256
+    data = deepcopy(_successful_trace_data())
+    completion = data["frame_completions"][0]
+    completion["adapter_frame_id"] = 99
+    receipt = completion["receipt"]
+    receipt["logical_frame_id"] = 42
+    receipt["receipt_sha256"] = _normative_receipt_sha256(receipt)
+    result = validate_execution_trace(data)
+    assert not result.passed
+    assert any("adapter_frame_id" in p for p in result.problems)
+
+
+# ---------------------------------------------------------------------------
+# Sanitized public-evidence projection (to_public_dict / validate_public_trace).
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_RECEIPT_FIELDS = (
+    "challenge_nonce",
+    "tokens",
+    "worker_session_id",
+    "stream_session_id",
+    "request_id",
+)
+
+
+def _successful_trace() -> ExecutionTrace:
+    collector = ExecutionTraceCollector()
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="orion-depth-mlx-phone-temporal",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="succeeded",
+            error_code=None,
+            error_detail=None,
+            transaction_outcome="committed",
+            depth_tokens_sha256=TOKEN_DIGEST,
+            delayed_by_codec=False,
+            receipt=_receipt(),
+        )
+    )
+    return collector.finalize("completed")
+
+
+def test_public_projection_removes_sensitive_fields():
+    """to_public_dict() strips replay material, raw tokens, and identifiers."""
+    trace = _successful_trace()
+    public = trace.to_public_dict()
+    receipt = public["frame_completions"][0]["receipt"]
+    for name in _SENSITIVE_RECEIPT_FIELDS:
+        assert name not in receipt, f"{name} must be removed from public receipt"
+
+
+def test_public_projection_preserves_evidence_fields():
+    """Chain digests, selector counts, compile delta, timing, and content hashes remain."""
+    trace = _successful_trace()
+    public = trace.to_public_dict()
+    receipt = public["frame_completions"][0]["receipt"]
+    # Chain verification digests.
+    assert receipt["receipt_sha256"] == trace.to_dict()["frame_completions"][0][
+        "receipt"
+    ]["receipt_sha256"]
+    assert receipt["previous_receipt_sha256"] == "0" * 64
+    # Frame ordering.
+    assert receipt["logical_frame_id"] == 0
+    assert receipt["request_sequence"] == 0
+    # Private invocation counts (selector proof).
+    for name in (
+        "private_invocations_expected",
+        "private_invocations_actual",
+        "private_invocations_successful",
+        "private_invocations_failed",
+    ):
+        assert receipt[name] == 150 or receipt[name] == 0, name
+    assert receipt["private_invocations_by_program"]["layer0"]["expected"] == 30
+    # Compile delta and frame timing (operational evidence).
+    assert receipt["compile_count_delta"] == 0
+    assert receipt["frame_duration_ns"] == 100
+    # Content hashes (not raw content).
+    assert receipt["token_sha256"] == TOKEN_DIGEST
+    assert receipt["tokens_bin_sha256"] == TOKEN_DIGEST
+    # Program digest and hidden-tensor digests.
+    assert receipt["program_set_digest"] == "5" * 64
+    assert receipt["hidden_cond_sha256"] == "2" * 64
+    # Operational provenance flags.
+    assert receipt["ok"] is True
+    assert receipt["private_invocation_known"] is True
+    assert receipt["native_fallback_used"] is False
+    assert receipt["output_placement"] == "host-memory+atomic-tokens-bin"
+    assert receipt["protocol_version"] == 2
+    assert receipt["receipt_schema"] == "voxtream.orion.depth-operational-receipt/2"
+
+
+def test_public_projection_does_not_mutate_internal_trace():
+    """The internal trace retains all sensitive fields after projection."""
+    trace = _successful_trace()
+    public = trace.to_public_dict()
+    # The public projection must be a separate object.
+    assert public is not trace.to_dict()
+    internal = trace.to_dict()["frame_completions"][0]["receipt"]
+    for name in _SENSITIVE_RECEIPT_FIELDS:
+        assert name in internal, f"{name} must remain in the internal trace"
+    assert internal["challenge_nonce"] == "1" * 64
+    assert internal["worker_session_id"] == "550e8400-e29b-41d4-a716-446655440000"
+    assert internal["tokens"] == list(range(1, 16))
+    # And the public receipt must not share storage with the internal one.
+    public_receipt = public["frame_completions"][0]["receipt"]
+    assert public_receipt is not internal
+
+
+def test_public_projection_redacts_unknown_receipt_error_strings():
+    """Free-form receipt errors outside the closed vocabulary become 'unknown'."""
+    collector = ExecutionTraceCollector()
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
+    failed = replace(_receipt(success=False), error="some-internal-diagnostic-leak")
+    failed = replace(failed, receipt_sha256=_normative_receipt_sha256(_receipt_to_dict(failed)))
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="mlx",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="recovered",
+            error_code="ERR_EVAL_FAILED",
+            error_detail="private-evaluation-failed",
+            transaction_outcome="recovered",
+            depth_tokens_sha256="9" * 64,
+            delayed_by_codec=False,
+            fallback_reason="persistent-worker-failed:PersistentWorkerEvalError",
+            receipt=failed,
+        )
+    )
+    trace = collector.finalize("completed")
+    public_receipt = trace.to_public_dict()["frame_completions"][0]["receipt"]
+    assert public_receipt["error"] == "unknown"
+    # The internal trace keeps the original diagnostic.
+    assert trace.to_dict()["frame_completions"][0]["receipt"]["error"] == (
+        "some-internal-diagnostic-leak"
+    )
+
+
+def test_public_projection_preserves_closed_vocabulary_receipt_errors():
+    """Receipt errors within the closed vocabulary are passed through verbatim."""
+    collector = ExecutionTraceCollector()
+    collector.begin_request(
+        _capability(),
+        audio_delay_frames=0,
+        reproducibility={"receipt_chain_anchor_sha256": "0" * 64},
+    )
+    failed = replace(_receipt(success=False), error="private-evaluation-failed")
+    failed = replace(failed, receipt_sha256=_normative_receipt_sha256(_receipt_to_dict(failed)))
+    collector.record_completion(
+        ExecutionFrameCompletion(
+            model_frame_index=0,
+            adapter_frame_id=0,
+            requested_backend="orion",
+            actual_backend="mlx",
+            attempt_count=1,
+            attempted_backend="orion",
+            attempt_outcome="recovered",
+            error_code="ERR_EVAL_FAILED",
+            error_detail="private-evaluation-failed",
+            transaction_outcome="recovered",
+            depth_tokens_sha256="9" * 64,
+            delayed_by_codec=False,
+            fallback_reason="persistent-worker-failed:PersistentWorkerEvalError",
+            receipt=failed,
+        )
+    )
+    public_receipt = collector.finalize("completed").to_public_dict()[
+        "frame_completions"
+    ][0]["receipt"]
+    assert public_receipt["error"] == "private-evaluation-failed"
+
+
+def test_validate_public_trace_accepts_projection():
+    """A to_public_dict() artifact passes the public validator."""
+    trace = _successful_trace()
+    result = validate_public_trace(trace.to_public_dict())
+    assert result.passed, result.problems
+
+
+def test_validate_public_trace_rejects_sensitive_receipt_fields():
+    """The public validator flags any sensitive field that survived projection."""
+    trace = _successful_trace()
+    public = trace.to_public_dict()
+    # Reintroduce a sensitive field that the projection would have stripped.
+    public["frame_completions"][0]["receipt"]["challenge_nonce"] = "1" * 64
+    result = validate_public_trace(public)
+    assert not result.passed
+    assert any("challenge_nonce" in p for p in result.problems)
+    # validate_execution_trace(public=False) still accepts the full internal form.
+    assert validate_execution_trace(trace.to_dict()).passed

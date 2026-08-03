@@ -462,6 +462,22 @@ def test_shutdown_exact_response_is_validated(tmp_path):
     assert json.loads(transport.requests[-1].decode()) == {"protocol_version": 2, "cmd": "shutdown"}
 
 
+def test_worker_is_single_use_after_close(tmp_path):
+    """A closed worker must not be restartable (prevents stale chain state)."""
+    transport = _FakeTransport()
+    worker = _ready_worker(tmp_path, transport)
+
+    def respond(data: bytes) -> None:
+        request = json.loads(data.decode())
+        if request.get("cmd") == "shutdown":
+            transport.responses.put(json.dumps({"protocol_version": 2, "ok": True, "shutdown": True, "worker_session_id": WORKER_SESSION}))
+
+    transport.on_write = respond
+    worker.close()
+    with pytest.raises(PersistentWorkerError, match="single-use"):
+        worker.start()
+
+
 def test_frame_receipt_to_dict_is_json_roundtrippable(tmp_path):
     identity = _RequestIdentity(stream_session_id="stream", logical_frame_id=0, request_id="request", request_sequence=0, challenge_nonce="a" * 64, hidden_cond_sha256="1" * 64, hidden_uncond_sha256="2" * 64, semantic_request_sha256="3" * 64, program_set_digest="4" * 64)
     worker = PersistentOrionWorker(export_dir=tmp_path, embeddings_path=tmp_path / "emb")
