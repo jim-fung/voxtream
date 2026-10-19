@@ -37,14 +37,33 @@ from voxtream.utils.provenance import (
 )
 
 
-SCHEMA_VERSION = "voxtream.orion.depth-export/1.5"
-PREVIOUS_SCHEMA_VERSION = "voxtream.orion.depth-export/1.4"
+SCHEMA_VERSION = "voxtream.orion.depth-export/1.6"
+PREVIOUS_SCHEMA_VERSION = "voxtream.orion.depth-export/1.5"
+COMPATIBLE_SCHEMA_VERSIONS = {
+    SCHEMA_VERSION,
+    PREVIOUS_SCHEMA_VERSION,
+    "voxtream.orion.depth-export/1.4",
+    "voxtream.orion.depth-export/1.0",
+}
 LEGACY_SCHEMA_VERSION = "voxtream.orion.depth-export/1.0"
+LAYER_REFERENCE_SCHEMA_VERSIONS = COMPATIBLE_SCHEMA_VERSIONS - {
+    LEGACY_SCHEMA_VERSION
+}
+FULL_ANE_REFERENCE_SCHEMA_VERSIONS = {
+    SCHEMA_VERSION,
+    PREVIOUS_SCHEMA_VERSION,
+}
 WEIGHTS_ARCHIVE = "depth_weights.npz"
 REFERENCE_ARCHIVE = "depth_reference.npz"
 LAYER_REFERENCE_ARCHIVE = "depth_layer_reference.npz"
 ANE_REFERENCE_DIR = "ane_references"
 MANIFEST_NAME = "depth_export.manifest.json"
+RUNTIME_ARTIFACTS = {
+    "audio_embeddings": ("audio_embeddings.weight", "audio_embeddings.fp32.bin"),
+    "audio_head": ("audio_head", "audio_head.fp32.bin"),
+}
+AUDIO_VOCAB_SIZE = 2050
+AUDIO_CODEBOOKS = 16
 REFERENCE_ARRAY_NAMES = {
     "hidden",
     "positions",
@@ -262,15 +281,42 @@ def export_depth_artifacts(
 
         weight_arrays: dict[str, np.ndarray] = {}
         for key in sorted(state_dict):
-            if key.startswith("dep_former.") or key == "audio_head":
+            if key.startswith("dep_former.") or key in {"audio_embeddings.weight", "audio_head"}:
                 array = state_dict[key].detach().cpu().numpy()
                 if array.dtype != np.float32 or not np.isfinite(array).all():
                     raise ValueError(f"{key} must be finite source float32")
                 weight_arrays[key] = array
-        if "audio_head" not in weight_arrays or not any(
-            key.startswith("dep_former.") for key in weight_arrays
+        if (
+            "audio_embeddings.weight" not in weight_arrays
+            or "audio_head" not in weight_arrays
+            or not any(key.startswith("dep_former.") for key in weight_arrays)
         ):
-            raise ValueError("checkpoint lacks required dep_former weights or audio_head")
+            raise ValueError(
+                "checkpoint lacks required dep_former weights, audio_embeddings.weight, "
+                "or audio_head"
+            )
+
+        expected_runtime_shapes = {
+            "audio_embeddings": (AUDIO_VOCAB_SIZE * AUDIO_CODEBOOKS, DEPTH_SPEC.dim),
+            "audio_head": (AUDIO_CODEBOOKS - 1, DEPTH_SPEC.dim, AUDIO_VOCAB_SIZE),
+        }
+        runtime_artifacts: dict[str, dict[str, Any]] = {}
+        for name, (source_key, filename) in RUNTIME_ARTIFACTS.items():
+            array = np.ascontiguousarray(weight_arrays[source_key], dtype=np.dtype("<f4"))
+            if array.shape != expected_runtime_shapes[name]:
+                raise ValueError(
+                    f"{source_key} shape {array.shape} != {expected_runtime_shapes[name]}"
+                )
+            path = staging_dir / filename
+            path.write_bytes(array.tobytes())
+            runtime_artifacts[name] = {
+                "source_key": source_key,
+                "path": filename,
+                "shape": list(array.shape),
+                "dtype": "float32-little-endian",
+                "payload_bytes": path.stat().st_size,
+                "sha256": sha256_file(path),
+            }
 
         layer_references = _build_layer_references(
             model, fixture_scenario=fixture_scenario
@@ -361,6 +407,7 @@ def export_depth_artifacts(
                 ],
             },
             "ane_references": ane_references,
+            "runtime_artifacts": runtime_artifacts,
             "blob_export": {
                 "manifest": BLOB_MANIFEST_NAME,
                 "sha256": sha256_file(blob_manifest_path),
@@ -475,19 +522,53 @@ def validate_depth_export_manifest(path: Path | str, *, verify_sources: bool = T
                 raise ValueError("depth export weight archive declaration is invalid")
             key = entry.get("archive_key")
             if key != entry.get("source_key") or not isinstance(key, str) or (
-                key != "audio_head" and not key.startswith("dep_former.")
+                key not in {"audio_embeddings.weight", "audio_head"}
+                and not key.startswith("dep_former.")
             ):
                 raise ValueError("depth export contains a non-depth weight key")
             if key in expected_weight_keys:
                 raise ValueError(f"duplicate archived tensor: {key}")
             expected_weight_keys.add(key)
             _validate_recorded_array(archives[WEIGHTS_ARCHIVE], key, entry)
-        if "audio_head" not in expected_weight_keys or not any(
-            key.startswith("dep_former.") for key in expected_weight_keys
+        if (
+            "audio_embeddings.weight" not in expected_weight_keys
+            or "audio_head" not in expected_weight_keys
+            or not any(key.startswith("dep_former.") for key in expected_weight_keys)
         ):
-            raise ValueError("depth export lacks required dep_former weights or audio_head")
+            raise ValueError(
+                "depth export lacks required dep_former weights, audio_embeddings.weight, "
+                "or audio_head"
+            )
         if expected_weight_keys != set(archives[WEIGHTS_ARCHIVE].files):
             raise ValueError("depth weights archive does not match manifest")
+
+        runtime_artifacts = manifest.get("runtime_artifacts")
+        if not isinstance(runtime_artifacts, dict) or set(runtime_artifacts) != set(RUNTIME_ARTIFACTS):
+            raise ValueError("depth export runtime artifact inventory is invalid")
+        expected_runtime_shapes = {
+            "audio_embeddings": (AUDIO_VOCAB_SIZE * AUDIO_CODEBOOKS, DEPTH_SPEC.dim),
+            "audio_head": (AUDIO_CODEBOOKS - 1, DEPTH_SPEC.dim, AUDIO_VOCAB_SIZE),
+        }
+        export_root = manifest_path.parent.resolve()
+        for name, (source_key, filename) in RUNTIME_ARTIFACTS.items():
+            record = runtime_artifacts[name]
+            source_array = np.asarray(archives[WEIGHTS_ARCHIVE][source_key], dtype=np.dtype("<f4"))
+            target = (export_root / filename).resolve()
+            expected_bytes = int(source_array.size * np.dtype("<f4").itemsize)
+            if (
+                not isinstance(record, dict)
+                or record.get("source_key") != source_key
+                or record.get("path") != filename
+                or record.get("shape") != list(expected_runtime_shapes[name])
+                or record.get("dtype") != "float32-little-endian"
+                or record.get("payload_bytes") != expected_bytes
+                or export_root not in target.parents
+                or not target.is_file()
+                or target.stat().st_size != expected_bytes
+                or sha256_file(target) != record.get("sha256")
+                or target.read_bytes() != np.ascontiguousarray(source_array).tobytes()
+            ):
+                raise ValueError(f"depth export runtime artifact is invalid: {name}")
         if blob_export is not None:
             validate_depth_blobs(
                 manifest_path.parent / BLOB_MANIFEST_NAME,

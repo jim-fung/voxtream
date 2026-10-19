@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.adapter import OrionBackendUnavailable
 from voxtream.backends.orion.capability import CapabilityReport
 from voxtream.backends.orion.selection import (

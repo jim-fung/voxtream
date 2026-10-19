@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+
+
+pytestmark = pytest.mark.unit
 import torch
 
 from voxtream.execution_trace import ExecutionTraceCollector, validate_execution_trace

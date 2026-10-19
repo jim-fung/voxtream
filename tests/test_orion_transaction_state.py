@@ -21,6 +21,9 @@ from dataclasses import FrozenInstanceError
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.state import (
     DEFAULT_CFG_ABI,
     NUM_CFG_BRANCHES,

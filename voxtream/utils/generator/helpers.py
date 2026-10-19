@@ -73,7 +73,8 @@ def text_generator(
     text: str, window_size: int = 1, delay_ms: int = None
 ) -> Generator[str | None, None, None]:
     words = text.split()
-    assert window_size >= 1, "window_size must be at least 1"
+    if window_size < 1:
+        raise ValueError("window_size must be at least 1")
 
     if delay_ms is None or delay_ms <= 0:
         for i in range(0, len(words), window_size):

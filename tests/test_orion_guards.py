@@ -12,6 +12,9 @@ from __future__ import annotations
 import threading
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.guards import (
     CancellationError,
     CancellationGuard,

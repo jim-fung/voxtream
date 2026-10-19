@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
+pytestmark = pytest.mark.unit
+
 from voxtream.utils.benchmark.evidence import validate_depth_loop_evidence
 from voxtream.utils.benchmark.schema import (
     DEPTH_LOOP_GATE_NAMES,

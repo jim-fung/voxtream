@@ -32,6 +32,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.errors import (
     OrionError,
     OrionErrorAction,

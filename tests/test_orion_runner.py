@@ -15,6 +15,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.interface import BackendCapabilities
 from voxtream.backends.orion import ORION_ROOT
 from voxtream.backends.orion.errors import OrionError

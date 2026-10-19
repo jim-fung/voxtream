@@ -9,6 +9,9 @@ from dataclasses import replace
 
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.execution_trace import (
     EXECUTION_TRACE_SCHEMA_ID,
     ExecutionCapabilityContext,

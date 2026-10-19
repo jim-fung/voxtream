@@ -232,6 +232,17 @@ def _print_summary(result_json: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
+    # Resolve bundled-resource defaults so installed console scripts work
+    # from any CWD (REL-BL-001).
+    from voxtream.resources import resolve_config, resolve_resource
+
+    if args.config == "configs/generator.json":
+        args.config = str(resolve_config("generator.json"))
+    if args.spk_rate_config == "configs/speaking_rate.json":
+        args.spk_rate_config = str(resolve_config("speaking_rate.json"))
+    if args.meta == "assets/benchmark/meta.csv":
+        args.meta = str(resolve_resource("assets/benchmark/meta.csv"))
+
     set_seed()
 
     with open(args.config) as f:

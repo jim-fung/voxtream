@@ -9,7 +9,9 @@ codebook-cache semantics. Audio codec decode is handled separately by
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
@@ -29,13 +31,119 @@ from voxtream.utils.model import (
 )
 
 
+# --- Boundary-crossing telemetry (MLX-BL-001) ---
+#
+# Thread-safe accumulator for Torch↔NumPy↔MLX transfer instrumentation.
+# Counts calls, byte volumes, and elapsed time so hot-path crossings can be
+# profiled without external tooling.
+
+
+@dataclass
+class CrossingCounters:
+    """Per-direction boundary-crossing counters."""
+
+    to_mx_calls: int = 0
+    to_mx_bytes: int = 0
+    to_mx_elapsed_s: float = 0.0
+    to_torch_calls: int = 0
+    to_torch_bytes: int = 0
+    to_torch_elapsed_s: float = 0.0
+
+
+@dataclass
+class CrossingTelemetry:
+    """Thread-safe accumulator for boundary-crossing instrumentation.
+
+    Call :meth:`snapshot` to get a read-only :class:`CrossingCounters`.
+    Call :meth:`reset` at frame boundaries to get per-frame deltas.
+    """
+
+    _counters: CrossingCounters = field(default_factory=CrossingCounters)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def record_to_mx(self, nbytes: int, elapsed: float) -> None:
+        with self._lock:
+            self._counters.to_mx_calls += 1
+            self._counters.to_mx_bytes += nbytes
+            self._counters.to_mx_elapsed_s += elapsed
+
+    def record_to_torch(self, nbytes: int, elapsed: float) -> None:
+        with self._lock:
+            self._counters.to_torch_calls += 1
+            self._counters.to_torch_bytes += nbytes
+            self._counters.to_torch_elapsed_s += elapsed
+
+    def snapshot(self) -> CrossingCounters:
+        """Return a point-in-time copy of the current counters."""
+        with self._lock:
+            return CrossingCounters(
+                to_mx_calls=self._counters.to_mx_calls,
+                to_mx_bytes=self._counters.to_mx_bytes,
+                to_mx_elapsed_s=self._counters.to_mx_elapsed_s,
+                to_torch_calls=self._counters.to_torch_calls,
+                to_torch_bytes=self._counters.to_torch_bytes,
+                to_torch_elapsed_s=self._counters.to_torch_elapsed_s,
+            )
+
+    def reset(self) -> CrossingCounters:
+        """Reset counters and return the previous values (for delta reads)."""
+        with self._lock:
+            prev = CrossingCounters(
+                to_mx_calls=self._counters.to_mx_calls,
+                to_mx_bytes=self._counters.to_mx_bytes,
+                to_mx_elapsed_s=self._counters.to_mx_elapsed_s,
+                to_torch_calls=self._counters.to_torch_calls,
+                to_torch_bytes=self._counters.to_torch_bytes,
+                to_torch_elapsed_s=self._counters.to_torch_elapsed_s,
+            )
+            self._counters = CrossingCounters()
+            return prev
+
+
+# Module-level telemetry instance, shared by the free functions.
+# MLXModelAdapter exposes it via crossing_telemetry().
+_global_telemetry = CrossingTelemetry()
+
+
+def _approx_byte_cost(value: object) -> int:
+    """Approximate the byte cost of a Torch or MLX tensor or NumPy array."""
+    nbytes = getattr(value, "nbytes", None)
+    if isinstance(nbytes, int):
+        return nbytes
+    nelement = getattr(value, "nelement", None)
+    element_size = getattr(value, "element_size", None)
+    try:
+        if callable(nelement) and callable(element_size):
+            return int(nelement()) * int(element_size())
+    except Exception:
+        pass
+    return 0
+
+
 def _to_mx(tensor: torch.Tensor) -> mx.array:
-    """Materialize a Torch value for the MLX runtime boundary."""
-    return mx.array(tensor.detach().cpu().numpy())
+    """Materialize a Torch value for the MLX runtime boundary.
+
+    Instrumented for MLX-BL-001: records call count, bytes, and elapsed time.
+    """
+    nbytes = _approx_byte_cost(tensor)
+    t0 = time.perf_counter()
+    result = mx.array(tensor.detach().cpu().numpy())
+    elapsed = time.perf_counter() - t0
+    _global_telemetry.record_to_mx(nbytes, elapsed)
+    return result
 
 
 def _to_torch(value: mx.array, *, device: str, dtype: torch.dtype) -> torch.Tensor:
-    return torch.from_numpy(np.array(value)).to(device=device, dtype=dtype)
+    """Materialize an MLX value for the Torch runtime boundary.
+
+    Instrumented for MLX-BL-001: records call count, bytes, and elapsed time.
+    """
+    nbytes = _approx_byte_cost(value)
+    t0 = time.perf_counter()
+    result = torch.from_numpy(np.array(value)).to(device=device, dtype=dtype)
+    elapsed = time.perf_counter() - t0
+    _global_telemetry.record_to_torch(nbytes, elapsed)
+    return result
 
 
 @dataclass
@@ -169,6 +277,24 @@ class MLXModelAdapter:
         self.phone_window_size = model_config.phone_window_size
         self.max_look_ahead = model_config.max_look_ahead
         self.num_phone_states = model_config.num_phone_states
+        # Audio embedding stride: previously hardcoded as the literal 2050
+        # (= mimi_vocab_size + 2 special tokens). Derive it from validated
+        # model metadata so a checkpoint/config mismatch fails at load time
+        # rather than silently selecting wrong embedding rows.
+        self.audio_vocab_stride = int(model_config.audio_vocab_size)
+        if self.audio_vocab_stride <= 0:
+            raise ValueError(
+                f"audio_vocab_stride must be positive, got {self.audio_vocab_stride}"
+            )
+        expected_table_rows = self.audio_vocab_stride * config.num_codebooks
+        table_rows = int(self.bundle.audio_embeddings.shape[0])
+        if table_rows != expected_table_rows:
+            raise ValueError(
+                "audio_embeddings table shape is incompatible with "
+                f"audio_vocab_stride={self.audio_vocab_stride} and "
+                f"num_codebooks={config.num_codebooks}: expected "
+                f"{expected_table_rows} rows, got {table_rows}."
+            )
         self.phone_former_mask = create_dynamic_la_masks(
             self.max_look_ahead, self.phone_window_size, 2048
         )
@@ -188,6 +314,26 @@ class MLXModelAdapter:
     def reset_caches(self) -> None:
         self.bundle.reset()
         self.sink.reset()
+
+    @staticmethod
+    def crossing_telemetry() -> CrossingTelemetry:
+        """Return the global boundary-crossing telemetry accumulator.
+
+        MLX-BL-001: provides call counts, byte volumes, and elapsed time
+        for Torch↔NumPy↔MLX transfers. Use ``snapshot()`` for cumulative
+        reads or ``reset()`` at frame boundaries for per-frame deltas.
+        """
+        return _global_telemetry
+
+    @staticmethod
+    def crossing_snapshot() -> CrossingCounters:
+        """Convenience: point-in-time copy of crossing counters."""
+        return _global_telemetry.snapshot()
+
+    @staticmethod
+    def reset_crossing_telemetry() -> CrossingCounters:
+        """Reset crossing counters and return the previous values."""
+        return _global_telemetry.reset()
 
     def _batch_arange(self, batch_size: int, device: torch.device) -> torch.Tensor:
         cached = self._batch_arange_cache
@@ -230,8 +376,8 @@ class MLXModelAdapter:
 
     def _audio_embeddings(self, tokens: torch.Tensor) -> mx.array:
         shifts = torch.arange(self.config.num_codebooks, device=tokens.device).view(1, -1, 1)
-        # The checkpoint's codebooks include two special entries beyond Mimi.
-        shifted = tokens + 2050 * shifts
+        # Stride is validated at adapter load against the embedding-table shape.
+        shifted = tokens + self.audio_vocab_stride * shifts
         return self.bundle.audio_embeddings[_to_mx(shifted)]
 
     def _temporal_hidden(self, phone: torch.Tensor, audio: torch.Tensor) -> mx.array:
@@ -377,7 +523,7 @@ class MLXModelAdapter:
                 capture(f"ci_sample_{codebook}", _to_torch(ci_sample, device=self.device, dtype=torch.long))
 
             depth_samples.append(ci_sample)
-            ci_embed = self.bundle.audio_embeddings[ci_sample + codebook * 2050]
+            ci_embed = self.bundle.audio_embeddings[ci_sample + codebook * self.audio_vocab_stride]
             current = mx.repeat(ci_embed, temporal.shape[0], axis=0)
 
         if depth_samples:

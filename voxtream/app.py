@@ -348,33 +348,46 @@ def demo_app(
 
 
 def main():
+    from voxtream.resources import resolve_config, resolve_resource
+
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-c",
         "--config",
         type=existing_file,
         help="Path to the config file",
-        default="configs/generator.json",
+        default=None,
     )
     parser.add_argument(
         "--app-config",
         type=existing_file,
         help="Path to the app config file",
-        default="configs/app.json",
+        default=None,
     )
     parser.add_argument(
         "--spk-rate-config",
         type=existing_file,
         help="Path to the speaking rate config file",
-        default="configs/speaking_rate.json",
+        default=None,
     )
     parser.add_argument(
         "--examples-config",
         type=existing_file,
         help="Path to the examples config file",
-        default="assets/examples.json",
+        default=None,
     )
     args = parser.parse_args()
+
+    # Resolve bundled-resource defaults so installed console scripts work
+    # from any CWD (REL-BL-001).
+    if args.config is None:
+        args.config = resolve_config("generator.json")
+    if args.app_config is None:
+        args.app_config = resolve_config("app.json")
+    if args.spk_rate_config is None:
+        args.spk_rate_config = resolve_config("speaking_rate.json")
+    if args.examples_config is None:
+        args.examples_config = resolve_resource("assets/examples.json")
 
     with open(args.config) as f:
         config = SpeechGeneratorConfig(**json.load(f))

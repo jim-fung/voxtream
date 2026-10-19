@@ -10,6 +10,14 @@ from torchaudio.transforms import Resample
 
 from voxtream.config import SpeechGeneratorConfig
 from voxtream.utils.generator.helpers import autocast_ctx
+from voxtream.utils.generator.prompt_cache import (
+    PromptCacheError,
+    cache_path_for,
+    compute_source_identity,
+    legacy_cache_path_for,
+    read_prompt_cache,
+    write_prompt_cache,
+)
 
 
 def encode_audio_prompt(
@@ -127,14 +135,47 @@ def prepare_prompt(
     enhance_prompt: bool = None,
     apply_vad: bool = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    prompt_path = prompt_audio_path.parent / f"{prompt_audio_path.stem}.prompt.npy"
-    if config.cache_prompt and prompt_path.exists():
-        prompt_data = np.load(prompt_path, allow_pickle=True).item()
-        audio_tokens = torch.from_numpy(prompt_data["audio_tokens"]).to(device)
-        spk_embedding = torch.from_numpy(prompt_data["spk_embedding"]).to(
-            device, dtype=dtype
-        )
-    else:
+    safe_cache_path = cache_path_for(prompt_audio_path)
+    legacy_cache_path = legacy_cache_path_for(prompt_audio_path)
+    cache_hit = False
+    audio_tokens = None
+    spk_embedding = None
+    if config.cache_prompt:
+        # Refuse the legacy pickle cache: it used allow_pickle=True and could
+        # execute arbitrary payloads. Remove it if present so the next safe
+        # write is not shadowed.
+        if legacy_cache_path.exists():
+            logger.warning(
+                "Removing legacy pickle prompt cache %s; safe NPZ cache replaces it.",
+                legacy_cache_path,
+            )
+            try:
+                legacy_cache_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if safe_cache_path.exists():
+            identity = compute_source_identity(
+                prompt_audio_path,
+                enhance_prompt=bool(enhance_prompt),
+                apply_vad=bool(apply_vad),
+                model_repo=config.model_repo,
+                model_name=config.model_name,
+                mimi_repo=config.mimi_repo,
+                mimi_name=config.mimi_name,
+            )
+            try:
+                cached_tokens, cached_embedding = read_prompt_cache(
+                    safe_cache_path, identity
+                )
+            except PromptCacheError as exc:
+                logger.info("Prompt cache miss (%s); re-encoding prompt.", exc)
+            else:
+                audio_tokens = torch.from_numpy(cached_tokens).to(device)
+                spk_embedding = torch.from_numpy(cached_embedding).to(
+                    device, dtype=dtype
+                )
+                cache_hit = True
+    if not cache_hit:
         waveform, orig_sr = torchaudio.load(str(prompt_audio_path))
         if waveform.shape[0] != 1:
             logger.warning(
@@ -156,9 +197,12 @@ def prepare_prompt(
                 min_speech_seg_sec=config.min_speech_seg_sec,
             )
 
-        assert (
-            waveform.shape[1] >= orig_sr * config.min_prompt_sec
-        ), f"Acoustic prompt is too short ({waveform.shape[1] / orig_sr:.2f} seconds); should be at least {config.min_prompt_sec} seconds."
+        if waveform.shape[1] < orig_sr * config.min_prompt_sec:
+            raise ValueError(
+                f"Acoustic prompt is too short "
+                f"({waveform.shape[1] / orig_sr:.2f} seconds); should be at least "
+                f"{config.min_prompt_sec} seconds."
+            )
         if waveform.shape[1] > orig_sr * config.max_prompt_sec:
             logger.warning(
                 f"Prompt audio is longer than {config.max_prompt_sec} seconds; trimming."
@@ -199,14 +243,20 @@ def prepare_prompt(
         )
 
         if config.cache_prompt:
-            np.save(
-                prompt_path,
-                {
-                    "audio_tokens": audio_tokens.cpu().numpy(),
-                    "spk_embedding": spk_embedding.to(
-                        device="cpu", dtype=torch.float16
-                    ).numpy(),
-                },
+            identity = compute_source_identity(
+                prompt_audio_path,
+                enhance_prompt=bool(enhance_prompt),
+                apply_vad=bool(apply_vad),
+                model_repo=config.model_repo,
+                model_name=config.model_name,
+                mimi_repo=config.mimi_repo,
+                mimi_name=config.mimi_name,
+            )
+            write_prompt_cache(
+                safe_cache_path,
+                audio_tokens.cpu().numpy(),
+                spk_embedding.to(device="cpu", dtype=torch.float16).numpy(),
+                identity,
             )
 
     audio_tokens = delay_audio_tokens(

@@ -61,9 +61,11 @@ def load_generator_model(
     state_dict = load_file(model_weight_path)
 
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
-    assert (
-        len(missing) == 0 and len(unexpected) == 0
-    ), f"Model weights mismatch!\nmissing: {missing}\nunexpected: {unexpected}"
+    if missing or unexpected:
+        raise ValueError(
+            "Model weights mismatch!\n"
+            f"missing: {missing}\nunexpected: {unexpected}"
+        )
 
     model = model.eval().to(device, dtype=dtype)
     model.setup_caches(max_batch_size=batch_size, dtype=dtype)

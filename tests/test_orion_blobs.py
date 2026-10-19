@@ -8,6 +8,9 @@ import struct
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion import blobs
 from voxtream.backends.orion.blobs import (
     BLOB_HEADER_SIZE,

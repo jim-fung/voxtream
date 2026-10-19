@@ -11,6 +11,9 @@ from pathlib import Path
 
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.interface import DEPTH_SPEC
 from voxtream.backends.orion import DECODE_BUCKET
 from voxtream.backends.orion.capability import (

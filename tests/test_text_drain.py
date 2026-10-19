@@ -9,6 +9,9 @@ import itertools
 
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.utils.generator.text import TEXT_NOT_READY, _collect_text_chunks
 
 

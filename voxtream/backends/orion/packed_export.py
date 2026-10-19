@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import struct
+import tempfile
 from pathlib import Path
 
 import numpy as np

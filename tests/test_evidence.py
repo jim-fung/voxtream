@@ -13,6 +13,9 @@ from pathlib import Path
 
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.utils.benchmark.evidence import (
     BaselineManifest,
     DEFAULT_THERMAL_PROTOCOL,

@@ -1,0 +1,16 @@
+# Frozen baseline of disabled mypy error codes (REL-BL-002).
+# Do NOT add codes here without review. To update after an intentional
+# change, run: python scripts/check_mypy_baseline.py --update
+arg-type
+assignment
+attr-defined
+call-overload
+import-untyped
+method-assign
+misc
+name-match
+no-redef
+operator
+override
+return-value
+union-attr

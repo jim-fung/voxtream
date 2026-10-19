@@ -25,6 +25,9 @@ import time
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.errors import OrionError
 from voxtream.backends.orion.runner import HIDDEN_SHAPE, OrionDepthEvalRequest, OrionRunner
 from voxtream.backends.orion.safety import WorkerRotationPolicy, WorkerRotationReason

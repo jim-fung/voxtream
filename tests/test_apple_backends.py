@@ -1,5 +1,9 @@
 """Portable checks for optional Apple-native backend contracts."""
 
+import pytest
+
+pytestmark = pytest.mark.mlx
+
 from voxtream.backends.interface import (
     DEPTH_SPEC,
     PHONE_SPEC,
@@ -50,8 +54,6 @@ def test_mlx_specs_match_all_three_voxtream_transformers():
 
 def test_decoder_protocol_accepts_masks_and_cache_controls():
     import inspect
-
-    import pytest
 
     pytest.importorskip("mlx")
     from voxtream.backends.mlx.decoder import MLXDecoder

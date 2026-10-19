@@ -10,6 +10,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+
+pytestmark = pytest.mark.server
 from fastapi.testclient import TestClient
 
 import voxtream.server as server
@@ -59,7 +62,27 @@ def server_client(monkeypatch):
         yield client
 
 
-def test_streaming_websocket_yields_audio_before_eot(server_client):
+def test_health_endpoint_reports_alive(server_client):
+    """OPS-BL-001: /health is a liveness probe that always succeeds."""
+    response = server_client.get("/health")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "alive"
+
+
+def test_ready_endpoint_reports_initialized(server_client):
+    """OPS-BL-001: /ready reports model initialization without sensitive paths."""
+    response = server_client.get("/ready")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["ready"] is True
+    assert "sample_rate" in data
+    # No sensitive paths or model details exposed.
+    assert ".bin" not in json.dumps(data)
+    assert "weights" not in json.dumps(data).lower()
+
+
+def test_streaming_websocket_yields_audio_before_eot_works(server_client):
     with server_client.websocket_connect("/voxtream") as ws:
         ws.send_json(
             {
@@ -152,7 +175,9 @@ def test_invalid_speaking_rate_returns_error(server_client):
         )
         response = ws.receive_json()
         assert response["type"] == "error"
-        assert "speaking_rate" in response["message"]
+        # SEC-BL-002: stable public code + request_id; no raw exception text.
+        assert response["code"] == "invalid_init"
+        assert "request_id" in response
 
 
 def test_speaking_rate_requires_full_stream(server_client):
@@ -167,10 +192,46 @@ def test_speaking_rate_requires_full_stream(server_client):
         )
         response = ws.receive_json()
         assert response["type"] == "error"
-        assert "full_stream=true" in response["message"]
+        # SEC-BL-002: stable public code; raw "full_stream=true" text is not sent.
+        assert response["code"] == "invalid_init"
+        assert "request_id" in response
 
 
-def test_concurrent_websockets_are_serialized(server_client):
+def test_metrics_endpoint_returns_snapshot(server_client):
+    """OPS-BL-001: /metrics returns structured metrics."""
+    response = server_client.get("/metrics")
+    assert response.status_code == 200
+    data = response.json()
+    assert "requests" in data
+    assert "lock_wait_ms" in data
+    assert "fpl_ms" in data
+    assert "frame_latency_ms" in data
+    assert "queue" in data
+    assert "cache" in data
+
+
+def test_metrics_endpoint_tracks_request(server_client):
+    """OPS-BL-001: after a WebSocket request, /metrics counters increment."""
+    with server_client.websocket_connect("/voxtream") as ws:
+        ws.send_json(
+            {
+                "event": "init",
+                "prompt_audio_path": "assets/audio/english_male.wav",
+                "text": "test metrics",
+            }
+        )
+        assert ws.receive_json()["type"] == "config"
+        assert isinstance(ws.receive_bytes(), bytes)
+        assert ws.receive_json()["type"] == "eos"
+
+    response = server_client.get("/metrics")
+    data = response.json()
+    assert data["requests"]["started"] >= 1
+    assert data["requests"]["completed"] >= 1
+    assert data["fpl_ms"]["count"] >= 1
+
+
+def test_concurrent_websockets_are_serialized_works(server_client):
     def request(text):
         with server_client.websocket_connect("/voxtream") as ws:
             ws.send_json(

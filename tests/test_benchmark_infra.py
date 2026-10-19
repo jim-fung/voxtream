@@ -1,3 +1,8 @@
+import pytest
+
+
+pytestmark = pytest.mark.unit
+
 """Tests for the benchmark profiler, stats, and schema modules.
 
 These tests require only numpy (no torch) so they run in any CI environment.

@@ -1,0 +1,297 @@
+{
+  "version": "1.1.0",
+  "description": "Fixed evaluation corpus for VoXtream Apple Silicon realtime optimization. Pinned prompts, texts, languages, and rate levels used to (a) detect quality regressions across devices/backends and (b) produce golden tensors for bitwise comparison. Do not edit entries without bumping the corpus version.",
+  "speakers": {
+    "english_male": {
+      "prompt_audio": "assets/audio/english_male.wav",
+      "language": "en"
+    },
+    "english_female": {
+      "prompt_audio": "assets/audio/english_female.wav",
+      "language": "en"
+    },
+    "chinese_female": {
+      "prompt_audio": "assets/audio/chinese_female.wav",
+      "language": "zh"
+    },
+    "hindi_male": {
+      "prompt_audio": "assets/audio/hindi_male.wav",
+      "language": "hi"
+    },
+    "spanish_male": {
+      "prompt_audio": "assets/audio/spanish_male.wav",
+      "language": "es"
+    },
+    "arabic_female": {
+      "prompt_audio": "assets/audio/arabic_female.wav",
+      "language": "ar"
+    },
+    "french_female": {
+      "prompt_audio": "assets/audio/french_female.wav",
+      "language": "fr"
+    },
+    "german_male": {
+      "prompt_audio": "assets/audio/german_male.wav",
+      "language": "de"
+    },
+    "japanese_male": {
+      "prompt_audio": "assets/audio/japanese_male.wav",
+      "language": "ja"
+    },
+    "russian_female": {
+      "prompt_audio": "assets/audio/russian_female.wav",
+      "language": "ru"
+    },
+    "portuguese_male": {
+      "prompt_audio": "assets/audio/portuguese_male.wav",
+      "language": "pt"
+    },
+    "swedish_female": {
+      "prompt_audio": "assets/audio/swedish_female.wav",
+      "language": "sv"
+    }
+  },
+  "texts": {
+    "short_en_1": "The work of the tailor is seen on each side.",
+    "short_en_2": "The primary coil has fifty turns.",
+    "short_en_3": "Get the trust fund to the bank early.",
+    "short_en_4": "One by one, the campfires were extinguished.",
+    "medium_en_1": "In general, however, some method is then needed to evaluate each approximation before proceeding.",
+    "medium_en_2": "VoXtream2 is a zero shot full stream text to speech model with dynamic speaking rate control that can be updated during an utterance.",
+    "medium_en_3": "When it comes to the crunch, our company will become insolvent if we do not act quickly and decisively.",
+    "long_en_1": "We present VoXtream2, a zero shot full stream text-to-speech (TTS) model with dynamic speaking rate control that can be updated during an utterance. The system can shift its pace while speech is already being produced. This allows a speaker to slow down for difficult content or move faster through simple phrases.",
+    "long_en_2": "Full stream text-to-speech (TTS) for interactive systems must start speaking with minimal delay while remaining controllable as text arrives incrementally. The voice should keep a natural rhythm as each new phrase becomes available. This helps assistants respond quickly while still sounding calm and clear.",
+    "long_en_3": "Recent progress in neural text-to-speech (TTS) synthesis has led to highly natural and intelligible speech generation. Modern models can produce voices with clear pronunciation and expressive prosody. These gains make synthetic speech useful in more demanding interactive settings.",
+    "digits_en": "The total is one hundred twenty three dollars and forty five cents, due on July fourteenth twenty twenty six.",
+    "punct_en": "Well, let me think... is it really necessary? Yes, I believe so; however, we should double-check the figures.",
+    "long_zh": "VoXtream2 combines distribution matching over duration states with classifier free guidance across conditioning signals to improve controllability and synthesis quality.",
+    "long_hi": "Prompt text masking enables textless audio prompting, removing the need for prompt transcription.",
+    "long_es": "Across standard zero shot benchmarks and a dedicated speaking rate test set, VoXtream2 achieves competitive objective and subjective results against public baselines.",
+    "long_ar": "In full stream mode, it runs four times faster than real time with seventy four milliseconds first packet latency on a consumer graphics processor.",
+    "long_fr": "It has long been argued that conversational agents must be able to generate speech incrementally.",
+    "long_sv": "However, most contemporary systems implicitly assume that speaking rate is static across an utterance.",
+    "edge_empty_trailing": "This sentence ends with several spaces and a pause.   ",
+    "edge_long_no_punct": "the quick brown fox jumps over the lazy dog and then continues running across the field toward the horizon without stopping",
+    "edge_repeated_words": "very very very very very very very very slow slow slow slow fast fast fast fast fast",
+    "edge_boundary_minimal": "Hi.",
+    "edge_boundary_exact_bucket": "The cat sat.",
+    "edge_repeated_phoneme": "bah bah bah bah bah bah bah bah bah bah bah bah",
+    "edge_cancellation_long": "This is a long text designed for mid stream cancellation testing. The generator should be able to stop cleanly when the consumer disconnects, without corrupting internal state for the next request. The text continues well beyond the point at which cancellation is expected to occur, ensuring that the cancellation path is exercised at a representative mid utterance position rather than only at the very start or end of generation.",
+    "edge_single_word": "Hello"
+  },
+  "rate_levels": [1, 2, 3, 4, 5, 6, 7],
+  "default_rate": 4.0,
+  "cases": [
+    {
+      "id": "EN-M-SHORT-1",
+      "speaker": "english_male",
+      "text": "short_en_1",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-SHORT-2",
+      "speaker": "english_male",
+      "text": "short_en_2",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-SHORT-1",
+      "speaker": "english_female",
+      "text": "short_en_3",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-MED-1",
+      "speaker": "english_male",
+      "text": "medium_en_1",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-MED-1",
+      "speaker": "english_female",
+      "text": "medium_en_2",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-LONG-1",
+      "speaker": "english_male",
+      "text": "long_en_1",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-LONG-1",
+      "speaker": "english_female",
+      "text": "long_en_2",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-FS-RATE1",
+      "speaker": "english_female",
+      "text": "medium_en_2",
+      "text_mode": "streaming",
+      "speaking_rate": 1.0
+    },
+    {
+      "id": "EN-FS-RATE3",
+      "speaker": "english_female",
+      "text": "medium_en_2",
+      "text_mode": "streaming",
+      "speaking_rate": 3.0
+    },
+    {
+      "id": "EN-FS-RATE4",
+      "speaker": "english_female",
+      "text": "medium_en_2",
+      "text_mode": "streaming",
+      "speaking_rate": 4.0
+    },
+    {
+      "id": "EN-FS-RATE5",
+      "speaker": "english_female",
+      "text": "medium_en_2",
+      "text_mode": "streaming",
+      "speaking_rate": 5.0
+    },
+    {
+      "id": "EN-FS-RATE7",
+      "speaker": "english_female",
+      "text": "medium_en_2",
+      "text_mode": "streaming",
+      "speaking_rate": 7.0
+    },
+    {
+      "id": "EN-M-DIGITS",
+      "speaker": "english_male",
+      "text": "digits_en",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-PUNCT",
+      "speaker": "english_female",
+      "text": "punct_en",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "ZH-F-LONG",
+      "speaker": "chinese_female",
+      "text": "long_zh",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "HI-M-LONG",
+      "speaker": "hindi_male",
+      "text": "long_hi",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "ES-M-LONG",
+      "speaker": "spanish_male",
+      "text": "long_es",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "AR-F-LONG",
+      "speaker": "arabic_female",
+      "text": "long_ar",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "FR-F-LONG",
+      "speaker": "french_female",
+      "text": "long_fr",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "SV-F-LONG",
+      "speaker": "swedish_female",
+      "text": "long_sv",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-LONG-RATE4",
+      "speaker": "english_male",
+      "text": "long_en_3",
+      "text_mode": "streaming",
+      "speaking_rate": 4.0
+    },
+    {
+      "id": "EN-M-EDGE-NOPUNCT",
+      "speaker": "english_male",
+      "text": "edge_long_no_punct",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-EDGE-REPEAT",
+      "speaker": "english_female",
+      "text": "edge_repeated_words",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-EDGE-TRAILING",
+      "speaker": "english_male",
+      "text": "edge_empty_trailing",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-EDGE-MINIMAL",
+      "speaker": "english_female",
+      "text": "edge_boundary_minimal",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-EDGE-BUCKET",
+      "speaker": "english_male",
+      "text": "edge_boundary_exact_bucket",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-F-EDGE-PHONEME",
+      "speaker": "english_female",
+      "text": "edge_repeated_phoneme",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    },
+    {
+      "id": "EN-M-EDGE-CANCEL",
+      "speaker": "english_male",
+      "text": "edge_cancellation_long",
+      "text_mode": "streaming",
+      "speaking_rate": 4.0
+    },
+    {
+      "id": "EN-F-EDGE-SINGLE",
+      "speaker": "english_female",
+      "text": "edge_single_word",
+      "text_mode": "non_streaming",
+      "speaking_rate": null
+    }
+  ],
+  "golden_subset": [
+    "EN-M-SHORT-1",
+    "EN-F-SHORT-1",
+    "EN-M-MED-1",
+    "EN-FS-RATE4",
+    "EN-M-DIGITS",
+    "ZH-F-LONG"
+  ]
+}

@@ -54,3 +54,7 @@ class SpeechGeneratorConfig:
     min_look_ahead_phones: int
     frame_repeat_counter: int
     deterministic: bool = False
+    # Optional bounded in-memory prompt cache tuning (GEN-BL-001). Defaults
+    # keep prior behavior for configs that do not specify these fields.
+    prompt_cache_entries: int = 8
+    prompt_cache_mb: int = 512

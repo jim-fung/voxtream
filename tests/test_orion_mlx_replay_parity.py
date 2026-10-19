@@ -23,6 +23,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 # ---- MLX availability gate ---------------------------------------------------
 # Skip the entire module if MLX cannot be imported (non-Apple-Silicon envs).
 # On this machine mlx.core 0.32.0 is installed, so the tests run for real.

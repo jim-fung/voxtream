@@ -216,6 +216,24 @@ To evaluate model's real time factor (RTF) and First packet latency (FPL) run `v
 | RTX3090 |                    | 74      | 0.256 |
 | RTX3090 | :heavy_check_mark: | 63      | 0.173 |
 
+### Performance-claim governance
+
+Every performance claim in this README, in release notes, or in any published
+documentation **must** link to an immutable, schema-validated evidence artifact
+produced by `voxtream-benchmark`. See [docs/benchmark-terminology.md](docs/benchmark-terminology.md)
+for metric definitions. Each claim must identify:
+
+- **Backend/config:** `transformer_backend`, `depth_backend`, `compile`, `quantize`, `quantize_bits`, `device`.
+- **Commit/export identity:** git revision, dirty-worktree flag, export manifest hash (for Orion).
+- **Environment:** device, chip, OS version, PyTorch/MLX versions.
+- **Corpus:** corpus version or content hash, number of cases.
+- **Metric definition:** which metrics from [docs/benchmark-terminology.md](docs/benchmark-terminology.md) are cited (e.g. "producer/model-service RTF", "warm FPL").
+- **Raw artifact:** path to the immutable, schema-validated JSON result in `benchmarks/`.
+- **Thermal protocol:** which thermal protocol was used during measurement.
+
+Claims that do not satisfy these requirements are not authoritative and should
+be treated as approximate until backed by validated evidence.
+
 ## TODO
 
 - [ ] Add finetuning instructions

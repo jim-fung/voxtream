@@ -17,6 +17,9 @@ from typing import Any
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.persistent_worker import (
     DEPTH_SERVE_PROTOCOL_VERSION,
     RECEIPT_SCHEMA,

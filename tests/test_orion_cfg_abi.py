@@ -15,6 +15,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.acoustic import synthesize_depth_tokens
 from voxtream.backends.orion.cfg import (
     SeparateEvalCfgABI,

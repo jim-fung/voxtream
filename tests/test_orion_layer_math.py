@@ -11,6 +11,9 @@ import numpy as np
 import pytest
 
 
+pytestmark = pytest.mark.unit
+
+
 EPSILON = np.float32(1e-5)
 
 

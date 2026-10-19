@@ -3,7 +3,7 @@ requires = ["setuptools>=70", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-license-files = ["LICENSE"]
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md"]
 
 [project]
 name = "voxtream"
@@ -14,7 +14,9 @@ license = { text = "MIT" }
 authors = [
   { name = "Nikita Torgashov", email = "torgaschov.nikita@gmail.com" }
 ]
-requires-python = ">=3.9"
+# Source uses PEP 604 unions (X | None) and zip(..., strict=...) which require
+# Python 3.10+. REL-BL-001: raise the declared floor to match actual syntax.
+requires-python = ">=3.10"
 keywords = [
   "text-to-speech",
   "streaming",
@@ -31,6 +33,8 @@ classifiers = [
 ]
 
 # install_requires (from requirements.txt)
+# Core inference + CLI + WebSocket server. REL-BL-001: fastapi and uvicorn
+# are now declared because voxtream-server ships as a console script.
 dependencies = [
   "numpy>=1.24",
   "safetensors>=0.4",
@@ -49,18 +53,30 @@ dependencies = [
   "gradio==4.44.1",
   "gradio_client==1.3.0",
   "starlette==0.52.1",
+  "fastapi",
+  "uvicorn",
   "pydantic==2.10.6",
   "setuptools>=70,<81",
   "silero-vad==6.2.0",
-  "jiwer==4.0.0",
-  "openai-whisper==20250625",
-  "pandas>=2.0",
   "websockets>=12.0",
   "sounddevice>=0.4"
 ]
 
 [project.optional-dependencies]
 apple = ["mlx>=0.32.0; platform_system == 'Darwin' and platform_machine == 'arm64' and python_version >= '3.10'"]
+# Training-only dependencies (REL-BL-001 split).
+train = [
+  "lightning==2.4.0",
+  "hydra-core==1.3.2",
+  "tensorboard==2.19.0",
+  "torchmetrics",
+]
+# Evaluation-only dependencies.
+eval = [
+  "jiwer==4.0.0",
+  "openai-whisper==20250625",
+  "pandas>=2.0",
+]
 dev = ["black", "isort", "flake8", "mypy", "pytest"]
 
 [project.urls]
@@ -81,6 +97,11 @@ voxtream-server = "voxtream.server:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["voxtream*"]
+
+# REL-BL-001: ship configs and assets inside the wheel so installed console
+# scripts can resolve them via importlib.resources from any CWD.
+[tool.setuptools.package-data]
+"voxtream" = ["configs/*.json", "configs/*.yaml", "assets/*.wav", "assets/*.csv", "assets/*.json"]
 
 # Tool configs merged from your original pyproject.toml
 [tool.black]
@@ -115,5 +136,4 @@ disable_error_code = [
   "override",
   "return-value",
   "union-attr",
-  "var-annotated",
 ]

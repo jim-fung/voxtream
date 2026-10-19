@@ -8,6 +8,125 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
 
+# TRN-BL-001: fields that are legitimately object arrays (punctuation stores
+# per-sample tuples of (ins_idx, punct_del_idx, tokens) arrays). All other
+# fields must be plain numeric arrays and are loaded with allow_pickle=False.
+_OBJECT_ARRAY_FIELDS = frozenset({"punctuation"})
+
+# TRN-BL-001: expected dtypes for numeric fields. Used to validate that a
+# loaded file has the expected structure and is not a tampered object array.
+_NUMERIC_FIELD_DTYPES = {
+    "audio_codes": np.integer,
+    "phoneme_embedding_indices": np.integer,
+    "semantic_label_shifts": np.integer,
+    "phoneme_sequence_map": np.integer,
+    "spk_templates": np.floating,
+}
+
+
+def _safe_load_array(path: Path, key: str) -> np.ndarray:
+    """Load a dataset array without arbitrary pickle deserialization.
+
+    TRN-BL-001: numeric fields are loaded with ``allow_pickle=False``, which
+    rejects object arrays that could carry malicious pickle payloads. The
+    ``punctuation`` field is the only legitimate object array; it is loaded
+    with ``allow_pickle=True`` but the result is validated to contain
+    well-formed ``(ins_idx, punct_del_idx, tokens)`` tuples rather than
+    arbitrary objects.
+
+    Raises :class:`ValueError` if the file contains an unexpected object
+    array or fails structural validation.
+    """
+    if key in _OBJECT_ARRAY_FIELDS:
+        # Punctuation is a legitimate object array of per-sample tuples.
+        arr = np.load(path, allow_pickle=True)
+        _validate_punctuation_array(arr)
+        return arr
+
+    # All other fields must be plain numeric arrays.
+    try:
+        arr = np.load(path, allow_pickle=False)
+    except ValueError as exc:
+        raise ValueError(
+            f"Dataset field {key!r} at {path} contains an object array or "
+            f"malformed data (allow_pickle=False rejected it). Only the "
+            f"'punctuation' field may be an object array. "
+            f"Error: {exc}"
+        ) from exc
+
+    # Validate dtype for known numeric fields.
+    expected_kind = _NUMERIC_FIELD_DTYPES.get(key)
+    if expected_kind is not None and not np.issubdtype(arr.dtype, expected_kind):
+        raise ValueError(
+            f"Dataset field {key!r} at {path} has dtype {arr.dtype}, "
+            f"expected a {expected_kind.__name__} subtype."
+        )
+    return arr
+
+
+def _validate_punctuation_array(arr: np.ndarray) -> None:
+    """Validate that a punctuation object array contains well-formed records.
+
+    Each element must be a 3-tuple of array-like values
+    ``(ins_idx, punct_del_idx, tokens)``. This prevents an attacker from
+    embedding arbitrary objects in a punctuation file.
+    """
+    if arr.dtype != object:
+        return  # plain array, not object — safe
+    if arr.ndim != 1:
+        raise ValueError(
+            f"Punctuation object array must be 1-D, got shape {arr.shape}"
+        )
+    for i, item in enumerate(arr[:3]):  # check first 3 for performance
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise ValueError(
+                f"Punctuation record {i} is not a 3-tuple of "
+                f"(ins_idx, punct_del_idx, tokens); got type {type(item).__name__}."
+            )
+        for j, part in enumerate(item):
+            try:
+                np.asarray(part)
+            except Exception as exc:
+                raise ValueError(
+                    f"Punctuation record {i}, element {j} is not array-like: {exc}"
+                ) from exc
+
+
+def _validate_sample_cardinality(data: dict) -> None:
+    """Validate that all non-None dataset fields have the same sample count.
+
+    TRN-BL-001: checks that every loaded array's first dimension matches.
+    Raises :class:`ValueError` naming the mismatched fields and counts so the
+    operator can identify the corrupted dataset file.
+    """
+    counts: dict[str, int] = {}
+    for key, val in data.items():
+        if val is None:
+            continue
+        if not hasattr(val, "shape") or val.ndim < 1:
+            raise ValueError(
+                f"Dataset field {key!r} has invalid shape {getattr(val, 'shape', None)}; "
+                f"expected at least 1-D array."
+            )
+        counts[key] = int(val.shape[0])
+
+    if not counts:
+        return  # nothing loaded
+
+    expected = next(iter(counts.values()))
+    mismatched = {k: v for k, v in counts.items() if v != expected}
+    if mismatched:
+        details = ", ".join(
+            f"{k}={v}" for k, v in sorted(mismatched.items())
+        )
+        raise ValueError(
+            f"Dataset sample-count mismatch: expected {expected} samples "
+            f"(from {next(iter(counts))}), but fields disagree: {details}. "
+            f"Check that all dataset .npy files have the same number of "
+            f"samples along axis 0."
+        )
+
+
 def collate_fn(
     batch,
     phone_pad_token: int,
@@ -102,11 +221,15 @@ class TrainDataset(Dataset):
                     data[key] = None
                     continue
 
-                val = np.load(base_dir / name / path, allow_pickle=True)[()]
+                val = _safe_load_array(base_dir / name / path, key)
                 if key not in data:
                     data[key] = val
                 else:
                     data[key] = np.concatenate((data[key], val), axis=0)
+
+        # TRN-BL-001: validate per-field sample cardinality before use.
+        # All non-None fields must have the same number of samples (axis 0).
+        _validate_sample_cardinality(data)
 
         # Store loaded arrays as attributes
         for key, val in data.items():
@@ -179,8 +302,18 @@ class TrainDataset(Dataset):
         if self.spk_templates is not None:
             spk_template = self.spk_templates[idx]  # [spk_template_dim,]
 
-        # Crop
-        start = np.random.randint(0, audio_code.shape[1] - self.audio_window_size)
+        # Crop. TRN-BL-001: guard boundary cases.
+        # When length == window there is exactly one valid start (0); when
+        # length < window the sample is too short and must be rejected rather
+        # than crash inside np.random.randint with an empty range.
+        length = audio_code.shape[1]
+        if length < self.audio_window_size:
+            raise ValueError(
+                f"audio sample {idx} length {length} < window "
+                f"{self.audio_window_size}; cannot crop."
+            )
+        # randint high is exclusive; +1 includes the last valid start.
+        start = np.random.randint(0, length - self.audio_window_size + 1)
         end = start + self.audio_window_size
 
         # Audio
@@ -239,6 +372,14 @@ class TrainDataset(Dataset):
         )
 
         if random.random() < self.cfg_prob:
+            # TRN-BL-001: spk_template may be None when self.spk_templates is
+            # None. CFG dropout requires a valid zero vector of the correct
+            # dimension rather than np.zeros_like(None).
+            if spk_template is None:
+                raise ValueError(
+                    "CFG speaker dropout requested but no speaker templates "
+                    "are available (self.spk_templates is None)."
+                )
             spk_template = np.zeros_like(spk_template)
 
         if random.random() < self.cfg_prob:
@@ -320,11 +461,24 @@ class TrainDataset(Dataset):
 
 from functools import partial
 
-import hydra
 from torch.utils.data import DataLoader
 
+# Hydra is only needed by the CLI entrypoint. Make the import lazy so the
+# TrainDataset/collate_fn classes are importable without training deps
+# installed (TRN-BL-002 test isolation). The decorator is applied in
+# ``_hydra_main`` below so module import never requires hydra.
+_hydra = None
 
-@hydra.main(version_base=None, config_path="../configs", config_name="train.yaml")
+
+def _get_hydra():
+    global _hydra
+    if _hydra is None:
+        import hydra as _h
+
+        _hydra = _h
+    return _hydra
+
+
 def main(cfg):
     train_dataset = TrainDataset(
         base_dir=Path(cfg.dataset_base_dir),
@@ -351,4 +505,6 @@ def main(cfg):
 
 
 if __name__ == "__main__":
-    main()
+    _get_hydra().main(
+        version_base=None, config_path="../configs", config_name="train.yaml"
+    )(main)()

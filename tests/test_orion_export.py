@@ -8,6 +8,9 @@ import sys
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.interface import DEPTH_SPEC
 from voxtream.backends.orion import DECODE_BUCKET
 from voxtream.backends.orion import export as orion_export

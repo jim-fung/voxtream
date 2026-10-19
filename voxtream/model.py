@@ -233,9 +233,8 @@ class Model(nn.Module):
             frame: (batch_size, num_codebooks)
             pred_shift: (batch_size)
         """
-        assert (
-            self.temp_former.caches_are_enabled()
-        ), "temp_former caches are not enabled"
+        if not self.temp_former.caches_are_enabled():
+            raise RuntimeError("temp_former caches are not enabled")
 
         local_input_pos, curr_temp_former_mask = self.sink_attention.get_context(
             input_pos=input_pos,

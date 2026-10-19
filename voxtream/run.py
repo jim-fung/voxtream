@@ -19,13 +19,15 @@ from voxtream.utils.generator import (
 
 
 def main():
+    from voxtream.resources import resolve_asset, resolve_config
+
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-pa",
         "--prompt-audio",
         type=existing_file,
         help="Path to the prompt audio file (5-10 sec of target voice. Max 20 sec).",
-        default="assets/audio/english_male.wav",
+        default=None,
     )
     parser.add_argument(
         "-t",
@@ -45,13 +47,13 @@ def main():
         "--config",
         type=existing_file,
         help="Path to the config file",
-        default="configs/generator.json",
+        default=None,
     )
     parser.add_argument(
         "--spk-rate-config",
         type=existing_file,
         help="Path to the speaking rate config file",
-        default="configs/speaking_rate.json",
+        default=None,
     )
     parser.add_argument(
         "--spk-rate",
@@ -96,6 +98,15 @@ def main():
         help="Quantization bits (MLX only). Default 8.",
     )
     args = parser.parse_args()
+
+    # Resolve bundled-resource defaults so installed console scripts work
+    # from any CWD (REL-BL-001).
+    if args.config is None:
+        args.config = resolve_config("generator.json")
+    if args.spk_rate_config is None:
+        args.spk_rate_config = resolve_config("speaking_rate.json")
+    if args.prompt_audio is None:
+        args.prompt_audio = resolve_asset("audio/english_male.wav")
 
     set_seed()
     with open(args.config) as f:

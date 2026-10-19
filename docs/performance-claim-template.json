@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VoXtream Performance Claim Template",
+  "description": "REL-BL-002: Every published performance claim must include these fields, linked to an immutable, schema-validated evidence artifact.",
+  "type": "object",
+  "required": [
+    "backend_config",
+    "commit_identity",
+    "environment",
+    "corpus",
+    "metric_definition",
+    "evidence_artifact",
+    "thermal_protocol"
+  ],
+  "properties": {
+    "backend_config": {
+      "type": "object",
+      "description": "Backend and inference configuration",
+      "required": ["transformer_backend", "device", "compile"],
+      "properties": {
+        "transformer_backend": {"type": "string", "enum": ["torch", "mlx"]},
+        "depth_backend": {"type": ["string", "null"]},
+        "device": {"type": "string"},
+        "compile": {"type": "boolean"},
+        "quantize": {"type": "integer"},
+        "quantize_bits": {"type": "integer"}
+      }
+    },
+    "commit_identity": {
+      "type": "object",
+      "description": "Source revision and export identity for reproducibility",
+      "required": ["git_revision", "dirty"],
+      "properties": {
+        "git_revision": {"type": "string"},
+        "dirty": {"type": "boolean"},
+        "export_manifest_sha256": {"type": ["string", "null"]}
+      }
+    },
+    "environment": {
+      "type": "object",
+      "description": "Hardware and software environment",
+      "required": ["device", "chip"],
+      "properties": {
+        "device": {"type": "string"},
+        "chip": {"type": "string"},
+        "os_version": {"type": "string"},
+        "torch_version": {"type": "string"},
+        "mlx_version": {"type": ["string", "null"]}
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "description": "Benchmark corpus identity",
+      "required": ["version", "num_cases"],
+      "properties": {
+        "version": {"type": "string"},
+        "content_sha256": {"type": "string"},
+        "num_cases": {"type": "integer"}
+      }
+    },
+    "metric_definition": {
+      "type": "object",
+      "description": "Which metrics are cited, using canonical terminology",
+      "required": ["metrics"],
+      "properties": {
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "cold_fpl",
+              "warm_fpl",
+              "producer_model_service_rtf",
+              "wall_rtf",
+              "delivered_rtf",
+              "frame_interval_p50",
+              "frame_interval_p95",
+              "frame_interval_p99"
+            ]
+          },
+          "minItems": 1
+        },
+        "terminology_doc": {"type": "string"}
+      }
+    },
+    "evidence_artifact": {
+      "type": "object",
+      "description": "Path to the immutable, schema-validated benchmark result",
+      "required": ["path", "schema"],
+      "properties": {
+        "path": {"type": "string"},
+        "schema": {"type": "string"},
+        "validated": {"type": "boolean"}
+      }
+    },
+    "thermal_protocol": {
+      "type": "string",
+      "description": "Thermal/power state during measurement"
+    }
+  }
+}

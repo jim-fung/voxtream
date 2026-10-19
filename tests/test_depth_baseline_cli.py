@@ -14,6 +14,9 @@ import time
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.utils.benchmark import depth_baseline
 from voxtream.benchmark import (
     capture_depth_baseline,

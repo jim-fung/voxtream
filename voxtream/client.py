@@ -190,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
         description="VoXtream WebSocket client with jitter-buffered playback.",
     )
     parser.add_argument("--uri", default="ws://localhost:7860/voxtream")
-    parser.add_argument("-pa", "--prompt-audio", default="assets/audio/english_male.wav")
+    parser.add_argument("-pa", "--prompt-audio", default=None)
     parser.add_argument("-t", "--text", default="Streaming synthesis starts right away.")
     parser.add_argument("--no-full-stream", dest="full_stream", action="store_false")
     parser.add_argument("--prefill-ms", type=int, default=240)
@@ -200,6 +200,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-playback", action="store_true")
     parser.add_argument("-o", "--output", default=None)
     args = parser.parse_args(argv)
+
+    # Resolve bundled default prompt audio from any CWD (REL-BL-001).
+    if args.prompt_audio is None:
+        from voxtream.resources import resolve_asset
+
+        try:
+            args.prompt_audio = str(resolve_asset("audio/english_male.wav"))
+        except FileNotFoundError:
+            args.prompt_audio = "assets/audio/english_male.wav"
 
     telemetry = asyncio.run(
         synthesize_and_play(

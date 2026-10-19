@@ -266,7 +266,17 @@ class SpeechGenerator:
         # In-memory prompt cache: avoids re-encoding the same prompt audio on
         # warm requests (the PRD's ≤250 ms warm first-packet target).  Keyed by
         # (path, mtime, device, dtype, enhance_prompt, apply_vad).
-        self._prompt_cache: dict[tuple, tuple] = {}
+        # Bounded by entry count and total bytes with LRU eviction so a
+        # long-lived server cannot grow its device-resident working set
+        # unboundedly (GEN-BL-001).
+        from voxtream.utils.generator.prompt_cache_lru import BoundedPromptCache
+
+        prompt_cache_entries = int(getattr(config, "prompt_cache_entries", 8) or 8)
+        prompt_cache_mb = int(getattr(config, "prompt_cache_mb", 512) or 512)
+        self._prompt_cache = BoundedPromptCache(
+            max_entries=prompt_cache_entries,
+            max_bytes=prompt_cache_mb * 1024 * 1024,
+        )
         self._prompt_cache_enabled = getattr(config, "cache_prompt", False)
 
 
@@ -499,6 +509,40 @@ class SpeechGenerator:
         else:
             self.mimi.reset_streaming()
 
+    def close(self) -> None:
+        """Release backend, codec, and cache resources idempotently.
+
+        Safe to call multiple times. Stops Mimi streaming state, clears the
+        in-memory prompt cache, and propagates close to backend adapters that
+        expose one. Used by the WebSocket server lifespan teardown and as the
+        ``__exit__`` target for context-manager use.
+        """
+        if self._mimi_streaming_started and self._mimi_stream_ctx is not None:
+            try:
+                self._mimi_stream_ctx.__exit__(None, None, None)
+            except Exception:
+                self.logger.warning("Mimi streaming teardown raised", exc_info=True)
+            self._mimi_streaming_started = False
+            self._mimi_stream_ctx = None
+        # Clear cached device-resident prompt tensors.
+        try:
+            self._prompt_cache.clear()
+        except Exception:
+            pass
+        # Propagate to backend adapters that own subprocess/worker resources.
+        model_close = getattr(self.model, "close", None)
+        if callable(model_close):
+            try:
+                model_close()
+            except Exception:
+                self.logger.warning("model close raised", exc_info=True)
+
+    def __enter__(self) -> "SpeechGenerator":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def generate_stream(
         self,
         prompt_audio_path: Path,
@@ -655,7 +699,8 @@ class SpeechGenerator:
                             enhance_prompt=enhance_prompt, apply_vad=apply_vad
                         ),
                     )
-                    self._prompt_cache[prompt_key] = result_tuple
+                    if prompt_key is not None:
+                        self._prompt_cache.put(prompt_key, result_tuple)
                     (
                         mimi_codes,
                         spk_embedding,
@@ -771,9 +816,12 @@ class SpeechGenerator:
                         else:
                             is_enough_text = True
 
-            assert (
-                frame_state.phone_emb_max_idx < phone_emb.shape[1]
-            ), "Phone embedding index out of range!"
+            if frame_state.phone_emb_max_idx >= phone_emb.shape[1]:
+                raise IndexError(
+                    "Phone embedding index out of range: "
+                    f"phone_emb_max_idx={frame_state.phone_emb_max_idx} "
+                    f">= phone_emb.shape[1]={phone_emb.shape[1]} at frame idx={idx}."
+                )
             with _stage("phone_reorder"):
                 phone_emb_chunk = self.model.reorder_phone_emb(
                     phone_emb, phone_emb_indices

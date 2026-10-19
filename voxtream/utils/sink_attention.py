@@ -21,8 +21,8 @@ class SinkAttention:
         self._sink_prompt_len = None
         self._sink_prompt_phone_emb = None
         self._sink_prompt_audio_tokens = None
-        self._sink_phone_emb_buf = []
-        self._sink_audio_tokens_buf = []
+        self._sink_phone_emb_buf: list[torch.Tensor] = []
+        self._sink_audio_tokens_buf: list[torch.Tensor] = []
         self._sink_pos_offset = 0
 
     def get_context(

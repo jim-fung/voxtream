@@ -11,6 +11,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.mlx
+
 mx = pytest.importorskip("mlx.core", reason="MLX not installed")
 
 from voxtream.backends.mlx.mimi import MLXMimiAdapter, MLXMimiDecoder

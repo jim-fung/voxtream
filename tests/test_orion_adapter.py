@@ -33,6 +33,9 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.backends.orion.adapter import (
     HYBRID_ORION_DEPTH_BACKEND,
     MLX_FALLBACK_BACKEND,

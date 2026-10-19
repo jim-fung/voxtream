@@ -11,6 +11,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+
+pytestmark = pytest.mark.unit
+
 from voxtream.utils.eval import (
     Corpus,
     EvalCase,
